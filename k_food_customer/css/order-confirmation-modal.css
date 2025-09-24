@@ -22,12 +22,12 @@
   max-width: 600px;
   padding: 0;
   border-radius: 20px;
-  box-shadow: 0 8px 32px rgba(31, 38, 135, 0.15);
+  box-shadow: 0 10px 40px rgba(255, 107, 107, 0.15);
   position: relative;
   transform: translateY(-30px);
   opacity: 0;
   transition: all 0.4s cubic-bezier(0.4, 0, 0.2, 1);
-  border: 1px solid rgba(255, 107, 107, 0.1);
+  border: 1px solid rgba(255, 107, 107, 0.12);
 }
 
 .modal.show .modal-content {
@@ -35,8 +35,9 @@
   opacity: 1;
 }
 
+/* ===== Header ===== */
 .modal-header {
-  padding: 24px 28px;
+  padding: 22px 28px;
   border-bottom: 2px solid #fff1f1;
   background: linear-gradient(145deg, #ff6b6b, #ff8989);
   color: white;
@@ -44,34 +45,30 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
-  position: relative;
-  overflow: hidden;
 }
 
 .modal-header h2 {
   margin: 0;
-  font-size: 1.75rem;
+  font-size: 1.6rem;
   font-family: "Poppins", sans-serif;
   font-weight: 600;
   letter-spacing: 0.5px;
-  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
 }
 
+/* ===== Close Button ===== */
 .modal-close {
   background: rgba(255, 255, 255, 0.15);
   border: none;
   color: white;
-  font-size: 1.5rem;
+  font-size: 1.4rem;
   cursor: pointer;
-  padding: 0;
-  width: 38px;
-  height: 38px;
+  width: 36px;
+  height: 36px;
   display: flex;
   align-items: center;
   justify-content: center;
   border-radius: 50%;
   transition: all 0.3s ease;
-  backdrop-filter: blur(4px);
 }
 
 .modal-close:hover {
@@ -79,16 +76,17 @@
   transform: rotate(90deg);
 }
 
+/* ===== Body ===== */
 .modal-body {
   padding: 28px;
-  background: linear-gradient(to bottom, #ffffff, #fff8f8);
+  background: linear-gradient(to bottom, #ffffff, #fff9f9);
 }
 
+/* Section */
 .summary-section {
   margin-bottom: 28px;
   padding-bottom: 24px;
   border-bottom: 2px solid #fff1f1;
-  position: relative;
 }
 
 .summary-section:last-child {
@@ -99,24 +97,14 @@
 
 .summary-section h3 {
   color: #ff6b6b;
-  margin: 0 0 20px 0;
+  margin: 0 0 18px 0;
   font-family: "Poppins", sans-serif;
-  font-size: 1.3rem;
+  font-size: 1.25rem;
   font-weight: 600;
-  display: flex;
-  align-items: center;
-  gap: 10px;
 }
 
-.summary-section h3 i {
-  font-size: 1.1rem;
-  opacity: 0.9;
-}
-
+/* Order Items */
 .order-items {
-  list-style: none;
-  padding: 0;
-  margin: 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -125,8 +113,8 @@
 .order-items li {
   display: flex;
   justify-content: space-between;
-  margin-bottom: 8px;
   font-family: "Roboto", sans-serif;
+  font-size: 0.95rem;
 }
 
 .item-price {
@@ -134,42 +122,41 @@
   color: #ff6b6b;
 }
 
-.price-breakdown {
+/* Payment Breakdown */
+.total-section .total-row {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 10px;
   font-family: "Roboto", sans-serif;
 }
 
-.price-row {
-  display: flex;
-  justify-content: space-between;
-  margin-bottom: 8px;
-}
-
-.price-row.discount {
+#modalDiscountRow {
   color: #2ecc71;
 }
 
-.price-row.total {
-  margin-top: 16px;
+.total-row:last-child {
+  margin-top: 14px;
+  border-top: 2px dashed #ffe5e5;
   padding-top: 16px;
-  border-top: 2px solid #f0f0f0;
   font-size: 1.2rem;
+  font-weight: 600;
   color: #ff6b6b;
 }
 
-.modal-footer {
-  padding: 20px 24px;
-  border-top: 1px solid #f0f0f0;
+/* ===== Footer / Actions ===== */
+.modal-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 12px;
+  gap: 14px;
+  margin-top: 24px;
 }
 
 .btn-confirm {
   background: linear-gradient(135deg, #ff6b6b, #ff8585);
   color: white;
   border: none;
-  padding: 12px 24px;
-  border-radius: 8px;
+  padding: 12px 26px;
+  border-radius: 10px;
   font-family: "Poppins", sans-serif;
   font-weight: 500;
   cursor: pointer;
@@ -178,7 +165,7 @@
 
 .btn-confirm:hover {
   transform: translateY(-1px);
-  box-shadow: 0 4px 12px rgba(255, 107, 107, 0.2);
+  box-shadow: 0 4px 14px rgba(255, 107, 107, 0.25);
 }
 
 .btn-cancel {
@@ -186,7 +173,7 @@
   color: #666;
   border: 1px solid #ddd;
   padding: 12px 24px;
-  border-radius: 8px;
+  border-radius: 10px;
   font-family: "Poppins", sans-serif;
   font-weight: 500;
   cursor: pointer;
@@ -194,37 +181,10 @@
 }
 
 .btn-cancel:hover {
-  background-color: #f5f5f5;
+  background-color: #f9f9f9;
 }
 
-.btn-confirm:disabled,
-.btn-cancel:disabled {
-  opacity: 0.7;
-  cursor: not-allowed;
-  transform: none;
-  box-shadow: none;
-}
-
-/* Loading animation */
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-.loading::after {
-  content: "";
-  width: 16px;
-  height: 16px;
-  margin-left: 8px;
-  border: 2px solid white;
-  border-top-color: transparent;
-  border-radius: 50%;
-  display: inline-block;
-  animation: spin 1s linear infinite;
-}
-
-/* Responsive styles */
+/* ===== Responsive ===== */
 @media (max-width: 640px) {
   .modal-content {
     margin: 0;

@@ -11,9 +11,24 @@ class AuthManager {
     // Rate limiting settings
     private const MAX_LOGIN_ATTEMPTS = 5;
     private const LOGIN_TIMEOUT = 900; // 15 minutes
+
+    // WebSocket token settings
+    private const WS_TOKEN_EXPIRY = 1800; // 30 minutes
     
-    public function __construct(PDO $db, array $config) {
-        $this->db = $db;
+    public function __construct(PDO $db = null, array $config = null) {
+        if ($db) {
+            $this->db = $db;
+        }
+        
+        // Load config if not provided
+        if (!$config) {
+            $configPath = __DIR__ . '/../api/config/auth.php';
+            if (file_exists($configPath)) {
+                $config = require $configPath;
+            } else {
+                throw new Exception("Auth configuration not found");
+            }
+        }
         $this->config = $config;
     }
     
@@ -136,6 +151,9 @@ class AuthManager {
     }
     
     public function logout() {
+        // Clear WebSocket tokens
+        $this->clearWebSocketToken();
+
         // Clear all session data
         $_SESSION = array();
         
@@ -182,5 +200,34 @@ class AuthManager {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Generate a WebSocket token and store it in session
+     */
+    public function generateWebSocketToken(int $expiry = null): string {
+        $expiry = $expiry ?? self::WS_TOKEN_EXPIRY;
+
+        $token = bin2hex(random_bytes(32));
+        $_SESSION['ws_token'] = $token;
+        $_SESSION['ws_token_expiry'] = time() + $expiry;
+
+        return $token;
+    }
+
+    /**
+     * Validate a WebSocket token against the session
+     */
+    public function validateWebSocketToken(string $token): bool {
+        return isset($_SESSION['ws_token'], $_SESSION['ws_token_expiry'])
+            && hash_equals($_SESSION['ws_token'], $token)
+            && time() < $_SESSION['ws_token_expiry'];
+    }
+
+    /**
+     * Clear WebSocket token (called on logout)
+     */
+    public function clearWebSocketToken(): void {
+        unset($_SESSION['ws_token'], $_SESSION['ws_token_expiry']);
     }
 }

@@ -178,26 +178,42 @@ $pageTitle = "Crew Dashboard";
     <div id="notification-container"></div>
 
     <!-- Scripts -->
-    <!-- AJAX Polling Configuration -->
-    <script src="../k_food_customer/js/websocket-config.js"></script>
+    <!-- Configuration -->
+    <script src="js/websocket-config.js"></script>
+    <script src="js/websocket-types.js"></script>
     
     <!-- Core Libraries -->
     <script src="js/notification-system.js"></script>
     <script src="js/websocket-manager.js"></script>
+    <script src="js/order-manager.js"></script>
+    <script src="js/crew-dashboard.js"></script>
     
-    <script>
-    // Initialize WebSocket connection for crew dashboard
-    document.addEventListener('DOMContentLoaded', async () => {
-        try {
-            // Initialize WebSocket manager
-            const ws = new WebSocketManager(WebSocketConfig.getConfig());
+    <script type="text/javascript">
+    (function() {
+        // Initialize WebSocket connection for crew dashboard
+        document.addEventListener('DOMContentLoaded', async function() {
+            console.log('DOM Content loaded');
+            console.log('WebSocket Config:', window.WS_CONFIG);
+            console.log('Auth Token:', window.WS_AUTH_TOKEN);
             
-            // Connect and authenticate
-            await ws.connect();
-            
-            // Listen for new orders
-            ws.on(WebSocketMessageTypes.NEW_ORDER, (orderData) => {
-                // Update orders display
+            try {
+                // Initialize WebSocket manager
+                window.wsManager = new WebSocketManager(window.WS_CONFIG);
+                
+                // Connect and authenticate
+                await window.wsManager.connect();
+                
+                // Initialize the order manager
+                window.orderManager = new OrderManager(window.wsManager);
+            } catch (error) {
+                console.error('Failed to initialize:', error);
+                if (window.notificationManager) {
+                    window.notificationManager.show('System initialization failed. Please refresh the page.', 'error');
+                }
+            }
+        });
+    })();
+    </script>
                 const ordersList = document.getElementById('activeOrders');
                 if (ordersList) {
                     const orderElement = createOrderElement(orderData);
@@ -290,6 +306,9 @@ $pageTitle = "Crew Dashboard";
             }
         });
     </script>
+    <script src="/js/core/config-manager.js"></script>
+    <script src="/js/websocket-config.js"></script>
+    <script src="/js/websocket-handler.js"></script>
 </body>
 </html>
         <!-- }

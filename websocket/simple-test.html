@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>K-Food WebSocket Test</title>
+    <style>
+      .panel {
+        margin: 20px;
+        padding: 20px;
+        border: 1px solid #ccc;
+      }
+      .connected {
+        color: green;
+      }
+      .disconnected {
+        color: red;
+      }
+      .messages {
+        height: 200px;
+        overflow-y: auto;
+        border: 1px solid #eee;
+        padding: 10px;
+        margin-top: 10px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="panel">
+      <h2>
+        Connection Status:
+        <span id="status" class="disconnected">Disconnected</span>
+      </h2>
+      <button onclick="connect()">Connect</button>
+      <button onclick="sendTestMessage()">Send Test Message</button>
+      <div id="messages" class="messages"></div>
+    </div>
+
+    <script>
+      let ws = null;
+
+      function log(message) {
+        const messages = document.getElementById("messages");
+        const div = document.createElement("div");
+        div.textContent = `${new Date().toLocaleTimeString()} - ${message}`;
+        messages.insertBefore(div, messages.firstChild);
+      }
+
+      function updateStatus(connected) {
+        const status = document.getElementById("status");
+        status.textContent = connected ? "Connected" : "Disconnected";
+        status.className = connected ? "connected" : "disconnected";
+      }
+
+      function connect() {
+        if (ws) {
+          log("Already connected");
+          return;
+        }
+
+        try {
+          ws = new WebSocket("ws://127.0.0.1:8080");
+
+          ws.onopen = () => {
+            updateStatus(true);
+            log("Connected to server");
+          };
+
+          ws.onclose = () => {
+            updateStatus(false);
+            log("Disconnected from server");
+            ws = null;
+          };
+
+          ws.onerror = (error) => {
+            log("WebSocket error: " + error.message);
+          };
+
+          ws.onmessage = (event) => {
+            log("Received: " + event.data);
+          };
+        } catch (error) {
+          log("Connection error: " + error.message);
+        }
+      }
+
+      function sendTestMessage() {
+        if (!ws) {
+          log("Not connected!");
+          return;
+        }
+
+        const message = {
+          type: "test",
+          text: "Hello from " + new Date().toLocaleTimeString(),
+          timestamp: Date.now(),
+        };
+
+        ws.send(JSON.stringify(message));
+        log("Sent: " + JSON.stringify(message));
+      }
+
+      // Auto-connect when page loads
+      connect();
+    </script>
+  </body>
+</html>

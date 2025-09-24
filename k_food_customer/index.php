@@ -32,7 +32,22 @@ include 'config.php';
     <link rel="stylesheet" href="css/cart.css"/>
     <link rel="shortcut icon" href="../logo-tab-icon.ico" type="image/x-icon" />
     <title>K-Food Delight</title>
+    
+    <!-- Core libraries -->
+    <script src="/js/core/notification-manager.js" defer></script>
+    <script src="/js/core/ajax-handler.js" defer></script>
+    <script src="/js/core/websocket-config.js" defer></script>
+    <script src="/js/core/connection-status-indicator.js" defer></script>
+    <script src="/js/core/websocket-handler.js" defer></script>
+    <script src="/js/core/bootstrap.js" defer></script>
+
+    <!-- Application scripts -->
     <script src="js/logout.js" defer></script>
+    <script src="js/signin.js" defer></script>
+    <script src="js/script.js" defer></script>
+    <script src="js/slider.js" defer></script>
+    <script src="js/cart.js" defer></script>
+    <script src="js/order-system.js" defer></script>
   </head>
   <body>
     
@@ -595,5 +610,8 @@ document.addEventListener('DOMContentLoaded', function() {
             to { transform: translateX(100%); opacity: 0; }
         }
     </style>
+    <script src="/js/core/config-manager.js"></script>
+    <script src="/js/websocket-config.js"></script>
+    <script src="/js/websocket-handler.js"></script>
   </body>
 </html>

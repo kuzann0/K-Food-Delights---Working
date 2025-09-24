@@ -18,14 +18,22 @@ if (empty($_SESSION['ws_token'])) {
 $wsConfig = [
     'port' => 8080,
     'host' => '127.0.0.1',
-    'path' => '/ws',
-    'token' => $_SESSION['ws_token']
+    'path' => 'ws',  // Remove leading slash
+    'token' => $_SESSION['ws_token'],
+    'secure' => isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on',
+    'reconnectAttempts' => 3,
+    'reconnectInterval' => 5000,
+    'heartbeatInterval' => 30000
 ];
 
 // Pass WebSocket config to JavaScript
 echo "<script>
-    window.WS_CONFIG = " . json_encode($wsConfig) . ";
-    window.WS_AUTH_TOKEN = '" . $_SESSION['ws_token'] . "';
+    document.addEventListener('DOMContentLoaded', () => {
+        window.WS_CONFIG = " . json_encode($wsConfig) . ";
+        window.WS_AUTH_TOKEN = '" . $_SESSION['ws_token'] . "';
+        console.log('WebSocket Config:', window.WS_CONFIG);
+        console.log('Auth Token:', window.WS_AUTH_TOKEN);
+    });
 </script>";
 
 // Maps integration temporarily removed
@@ -1788,7 +1796,7 @@ $fullName = $userInfo['first_name'] . ' ' . $userInfo['last_name'];
     </div>
 
     <!-- Order Confirmation Modal -->
-    <div id="orderConfirmationModal" class="modal">
+    <div id="orderConfirmationModal" class="confirmation-modal">
         <div class="modal-content">
             <div class="modal-header">
                 <h2><i class="fas fa-utensils"></i> Confirm Your Order</h2>
@@ -2192,10 +2200,11 @@ $fullName = $userInfo['first_name'] . ' ' . $userInfo['last_name'];
     <!-- Form Validation -->
     <script src="js/checkout-form-validator.js"></script>
     
-    <!-- Order Handling -->
+    <!-- WebSocket and Order Handling -->
+    <script src="js/websocket-handler.js"></script>
     <script src="js/ajax-handler.js"></script>
     <script src="js/order-ajax-handler.js"></script>
-    <script src="js/order-confirmation-handler.js"></script>
+    <!-- <script src="js/order-confirmation-handler.js"></script> -->
     <script src="js/order-success-handler.js"></script>
     <script src="js/order-submission.js"></script>
 <script>
@@ -2299,103 +2308,135 @@ $fullName = $userInfo['first_name'] . ' ' . $userInfo['last_name'];
     });
 </script>
 <script>
-    // Initialize on page load
-    document.addEventListener('DOMContentLoaded', function() {
-        // Update initial order summary
-        const cartItems = JSON.parse(document.getElementById('cart-data')?.value || '[]');
-        const initialAmounts = recalculateAmounts(cartItems);
-        updateOrderSummary(initialAmounts);
-        
-        // Setup amount recalculation on cart changes
-        document.addEventListener('cartUpdated', function(e) {
-            const updatedAmounts = recalculateAmounts(e.detail.items);
-            updateOrderSummary(updatedAmounts);
-        });
-
-        // Add form submission handler
-        const checkoutForm = document.getElementById('checkout-form');
-        if (checkoutForm) {
-            checkoutForm.addEventListener('submit', async function(e) {
-                e.preventDefault();
-                try {
-                    // Show loading state
-                    const submitButton = this.querySelector('button[type="submit"]');
-                    const originalText = submitButton.textContent;
-                    submitButton.disabled = true;
-                    submitButton.textContent = 'Processing Order...';
-
-                    // Validate and submit order
-                    const validationResult = await validateOrderForm(this);
-                    if (!validationResult.isValid) {
-                        throw new Error(validationResult.errors.join('\n'));
-                    }
-
-                    const orderData = await prepareOrderData(this);
-                    const response = await submitOrder(orderData);
-                    await handleOrderResponse(response);
-
-                } catch (error) {
-                    handleOrderError(error);
-                } finally {
-                    // Reset button state
-                    submitButton.disabled = false;
-                    submitButton.textContent = originalText;
-                }
-            });
-        }
-
-        // Initialize discounts if available
-        if (typeof updateDiscounts === 'function') {
-            updateDiscounts();
-        }
-    });
-
-    // Order status updates are handled by order-confirmation-handler.js via AJAX
-    // This ensures real-time updates for order status and crew dashboard
-
-    // Promo code handling
-    async function applyPromoCode() {
-        const promoInput = document.getElementById('promoCode');
-        const promoCode = promoInput.value.trim();
-        
-        if (!promoCode) {
-            showNotification('error', 'Please enter a promo code');
+    // Initialize handlers after DOM is fully loaded
+    document.addEventListener('DOMContentLoaded', async () => {
+        try {
+            // Initialize order confirmation handler once
+            window.orderConfirmationHandler = OrderConfirmationHandler.init();
+        } catch (error) {
+            console.error('Failed to initialize OrderConfirmationHandler:', error);
+            notificationManager.show(
+                'System initialization failed. Please refresh the page.',
+                NotificationType.ERROR
+            );
             return;
         }
 
-        try {
-            const response = await fetch('api/validate_promo.php', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-CSRF-Token': document.querySelector('meta[name="csrf-token"]').content
-                },
-                body: JSON.stringify({ promoCode })
-            });
+        // Set up place order button handler
+        const placeOrderBtn = document.getElementById('placeOrderBtn');
+        if (placeOrderBtn) {
+            placeOrderBtn.addEventListener('click', async () => {
+                try {
+                    // Validate form
+                    const form = document.getElementById('checkoutForm');
+                    if (!form.checkValidity()) {
+                        form.reportValidity();
+                        return;
+                    }
 
-            const data = await response.json();
+                    // Calculate subtotal from cart items
+                    const subtotal = cartManager.items.reduce(
+                        (sum, item) => sum + (item.price * item.quantity),
+                        0
+                    );
+                    const total = subtotal;
 
-            if (data.success) {
-                showNotification('success', data.message || 'Promo code applied successfully');
-                
-                // Update the order summary with the new discount
-                if (data.discount) {
-                    const cartItems = JSON.parse(document.getElementById('cart-data').value || '[]');
-                    const amounts = recalculateAmounts(cartItems, data.discount);
-                    updateOrderSummary(amounts);
+                    // Validate required fields
+                    const requiredFields = {
+                        customerName: document.getElementById('customerName'),
+                        phone: document.getElementById('phone'),
+                        address: document.getElementById('address')
+                    };
+
+                    for (const [field, element] of Object.entries(requiredFields)) {
+                        if (!element || !element.value) {
+                            throw new Error(`${field} is required`);
+                        }
+                    }
+
+                    // Build order data
+                    const orderData = {
+                        items: cartManager.items.map(item => ({
+                            name: item.name || '',
+                            quantity: parseInt(item.quantity) || 0,
+                            price: parseFloat(item.price) || 0,
+                            product_id: item.product_id
+                        })).filter(item =>
+                            item.quantity > 0 &&
+                            item.price > 0 &&
+                            item.product_id
+                        ),
+                        customerName: requiredFields.customerName.value,
+                        phone: requiredFields.phone.value,
+                        address: requiredFields.address.value,
+                        instructions: document.getElementById('deliveryInstructions')?.value || '',
+                        customerId: document.getElementById('userId')?.value,
+                        paymentMethod: document.querySelector('input[name="paymentMethod"]:checked')?.value,
+                        timestamp: new Date().toISOString(),
+                        amounts: {
+                            subtotal: parseFloat(subtotal.toFixed(2)),
+                            total: parseFloat(total.toFixed(2))
+                        }
+                    };
+
+                    // Show confirmation modal with order details
+                    await window.orderConfirmationHandler.showConfirmation(orderData);
+
+                } catch (error) {
+                    console.error('Error processing order:', error);
+                    notificationManager.show(
+                        'Error processing order. Please try again.',
+                        NotificationType.ERROR
+                    );
                 }
-                
-                // Disable the input and button
-                promoInput.disabled = true;
-                document.querySelector('.apply-promo-btn').disabled = true;
-            } else {
-                showNotification('error', data.message || 'Invalid promo code');
-            }
-        } catch (error) {
-            console.error('Error applying promo code:', error);
-            showNotification('error', 'Failed to apply promo code. Please try again.');
+            });
         }
-    }
+
+        // Initialize cart and notifications
+        cartManager.init();
+        notificationManager.init();
+
+        // Initialize amount handling
+        const cartItems = JSON.parse(document.getElementById('cart-data')?.value || '[]');
+        const initialAmounts = recalculateAmounts(cartItems);
+        updateOrderSummary(initialAmounts);
+
+        // Listen for cart updates
+        document.addEventListener('cartUpdated', (e) => {
+            const updatedAmounts = recalculateAmounts(e.detail.items);
+            updateOrderSummary(updatedAmounts);
+        });
+    });
 </script>
+
+</script>
+<!-- <script>
+const OrderConfirmationHandler = {
+  open() {
+    document.getElementById("orderConfirmationModal").classList.add("active");
+  },
+  close() {
+    document.getElementById("orderConfirmationModal").classList.remove("active");
+  },
+  processOrder() {
+    // TODO: integrate AJAX/WebSocket order submission here
+    alert("Order placed successfully!");
+    this.close();
+  }
+};
+
+document.addEventListener("DOMContentLoaded", () => {
+  const placeOrderBtn = document.querySelector(".place-order-btn");
+  if (placeOrderBtn) {
+    placeOrderBtn.addEventListener("click", (e) => {
+      e.preventDefault(); // prevent default form action
+      OrderConfirmationHandler.open();
+    });
+  }
+});
+</script> -->
+<script src="js/order-confirmation-handler.js"></script>
+
+
 </body>
 </html>

@@ -1,0 +1,742 @@
+
+<?php
+namespace KFood\WebSocket;
+
+use Ratchet\MessageComponentInterface;
+use Ratchet\ConnectionInterface;
+use Redis;
+use Monolog\Logger;
+use Monolog\Handler\StreamHandler;
+use React\EventLoop\Loop;
+use KFood\Database\DatabaseManager;
+use KFood\Auth\TokenValidator;
+
+class WebSocketServer implements MessageComponentInterface
+{
+    protected $clients;
+    protected $subscriptions;
+    protected $authTokens;
+    protected $heartbeats;
+    protected $messageQueue;
+    protected $clientRoles;
+    protected $logger;
+    protected $config;
+    protected $redis;
+    protected $db;
+    protected $tokenValidator;
+
+    protected $pendingAcks;    protected $pendingAcks;
+
+    protected $pendingMessages;    protected $pendingMessages;
+
+    
+
+    public function __construct()    public function __construct() {
+
+    {        // Initialize collections
+
+        // Initialize collections        $this->clients = new \SplObjectStorage;
+
+        $this->clients = new \SplObjectStorage;        $this->subscriptions = [];
+
+        $this->subscriptions = [];        $this->authTokens = [];
+
+        $this->authTokens = [];        $this->heartbeats = [];
+
+        $this->heartbeats = [];        $this->messageQueue = [];
+
+        $this->messageQueue = [];        $this->clientRoles = [];
+
+        $this->clientRoles = [];        $this->pendingAcks = [];
+
+        $this->pendingAcks = [];        $this->pendingMessages = new \SplObjectStorage;
+
+        $this->pendingMessages = new \SplObjectStorage;        
+
+        // Initialize logger
+
+        // Initialize logger        $this->logger = new \Monolog\Logger('websocket');
+
+        $this->logger = new Logger('websocket');        $this->logger->pushHandler(new \Monolog\Handler\StreamHandler(
+
+        $this->logger->pushHandler(new StreamHandler(            dirname(__DIR__) . '/logs/websocket.log',
+
+            dirname(__DIR__) . '/logs/websocket.log',            \Monolog\Logger::DEBUG
+
+            Logger::DEBUG        ));
+
+        ));        
+
+        // Load configuration
+
+        // Load configuration        $this->config = require dirname(__DIR__) . '/config/websocket.php';
+
+        $this->config = require dirname(__DIR__) . '/config/websocket.php';        
+
+        // Initialize Redis if enabled
+
+        // Initialize Redis if enabled        if ($this->config['redis']['enabled']) {
+
+        if ($this->config['redis']['enabled']) {            try {
+
+            try {                $this->redis = new \Redis();
+
+                $this->redis = new Redis();                $this->redis->connect(
+
+                $this->redis->connect(                    $this->config['redis']['host'],
+
+                    $this->config['redis']['host'],                    $this->config['redis']['port']
+
+                    $this->config['redis']['port']                );
+
+                );                if ($this->config['redis']['password']) {
+
+                if ($this->config['redis']['password']) {                    $this->redis->auth($this->config['redis']['password']);
+
+                    $this->redis->auth($this->config['redis']['password']);                }
+
+                }            } catch (\Exception $e) {
+
+            } catch (\Exception $e) {                $this->logger->error('Redis connection failed: ' . $e->getMessage());
+
+                $this->logger->error('Redis connection failed: ' . $e->getMessage());            }
+
+            }        }
+
+        }        
+
+        // Start periodic tasks
+
+        // Start periodic tasks        $this->startPeriodicTasks();
+
+        $this->startPeriodicTasks();    }
+
+    }    
+
+    public function onOpen(ConnectionInterface $conn) {
+
+    public function onOpen(ConnectionInterface $conn)        $this->clients->attach($conn);
+
+    {        $this->heartbeats[$conn->resourceId] = time();
+
+        $this->clients->attach($conn);        
+
+        $this->heartbeats[$conn->resourceId] = time();        // Log new connection with headers for debugging
+
+        echo "New connection! ({$conn->resourceId})\n";
+
+        // Log new connection with headers for debugging        echo "Connection details: " . json_encode([
+
+        $this->logger->info("New connection ({$conn->resourceId})", [            'headers' => $conn->httpRequest->getHeaders(),
+
+            'headers' => $conn->httpRequest->getHeaders(),            'path' => $conn->httpRequest->getUri()->getPath(),
+
+            'path' => $conn->httpRequest->getUri()->getPath(),            'query' => $conn->httpRequest->getUri()->getQuery()
+
+            'query' => $conn->httpRequest->getUri()->getQuery()        ]) . "\n";
+
+        ]);    }
+
+    }    
+
+    protected function startPeriodicTasks() {
+
+    protected function startPeriodicTasks()        // Check heartbeats every 30 seconds
+
+    {        $loop = \React\EventLoop\Loop::get();
+
+        $loop = Loop::get();        $loop->addPeriodicTimer(30, function () {
+
+            $this->checkHeartbeats();
+
+        // Check heartbeats every 30 seconds        });
+
+        $loop->addPeriodicTimer(30, function () {        
+
+            $this->checkHeartbeats();        // Process message queue every 5 seconds
+
+        });        $loop->addPeriodicTimer(5, function () {
+
+            $this->processMessageQueue();
+
+        // Process message queue every 5 seconds        });
+
+        $loop->addPeriodicTimer(5, function () {        
+
+            $this->processMessageQueue();        // Clean up expired tokens every minute
+
+        });        $loop->addPeriodicTimer(60, function () {
+
+            $this->cleanupExpiredTokens();
+
+        // Clean up expired tokens every minute        });
+
+        $loop->addPeriodicTimer(60, function () {    }
+
+            $this->cleanupExpiredTokens();    
+
+        });    protected function checkHeartbeats() {
+
+    }        $now = time();
+
+        foreach ($this->clients as $client) {
+
+    protected function checkHeartbeats()            if (!isset($this->heartbeats[$client->resourceId])) {
+
+    {                continue;
+
+        $now = time();            }
+
+        foreach ($this->clients as $client) {            
+
+            if (!isset($this->heartbeats[$client->resourceId])) {            $lastBeat = $this->heartbeats[$client->resourceId];
+
+                continue;            if ($now - $lastBeat > 90) { // No heartbeat for 90 seconds
+
+            }                $this->logger->warning("Client {$client->resourceId} heartbeat timeout");
+
+                $client->close();
+
+            $lastBeat = $this->heartbeats[$client->resourceId];            }
+
+            if ($now - $lastBeat > 90) { // No heartbeat for 90 seconds        }
+
+                $this->logger->warning("Client {$client->resourceId} heartbeat timeout");    }
+
+                $client->close();    
+
+            }    protected function processMessageQueue() {
+
+        }        foreach ($this->messageQueue as $clientId => $messages) {
+
+    }            foreach ($this->clients as $client) {
+
+                if ($client->resourceId === $clientId) {
+
+    protected function processMessageQueue()                    while (!empty($this->messageQueue[$clientId])) {
+
+    {                        $message = array_shift($this->messageQueue[$clientId]);
+
+        foreach ($this->messageQueue as $clientId => $messages) {                        try {
+
+            foreach ($this->clients as $client) {                            $client->send(json_encode($message));
+
+                if ($client->resourceId === $clientId) {                        } catch (\Exception $e) {
+
+                    while (!empty($this->messageQueue[$clientId])) {                            $this->logger->error("Failed to send queued message: " . $e->getMessage());
+
+                        $message = array_shift($this->messageQueue[$clientId]);                            // Re-queue important messages
+
+                        try {                            if ($message['important'] ?? false) {
+
+                            $client->send(json_encode($message));                                array_unshift($this->messageQueue[$clientId], $message);
+
+                        } catch (\Exception $e) {                            }
+
+                            $this->logger->error("Failed to send queued message: " . $e->getMessage());                            break;
+
+                            if ($message['important'] ?? false) {                        }
+
+                                array_unshift($this->messageQueue[$clientId], $message);                    }
+
+                            }                    break;
+
+                            break;                }
+
+                        }            }
+
+                    }        }
+
+                    break;    }
+
+                }    
+
+            }    public function onMessage(ConnectionInterface $from, $msg) {
+
+        }        try {
+
+    }            $data = json_decode($msg, true);
+
+            
+
+    public function onMessage(ConnectionInterface $from, $msg)            if (!$data || !isset($data['type'])) {
+
+    {                $this->sendError($from, "Invalid message format");
+
+        try {                return;
+
+            $data = json_decode($msg, true, 512, JSON_THROW_ON_ERROR);            }
+
+            
+
+            if (!isset($data['type'])) {            // Update heartbeat timestamp
+
+                $this->sendError($from, "Invalid message format");            $this->heartbeats[$from->resourceId] = time();
+
+                return;            
+
+            }            // Handle message by type
+
+            switch ($data['type']) {
+
+            // Update heartbeat timestamp                case 'heartbeat':
+
+            $this->heartbeats[$from->resourceId] = time();                    $this->handleHeartbeat($from);
+
+                    break;
+
+            switch ($data['type']) {                    
+
+                case 'heartbeat':                case 'auth':
+
+                    $this->handleHeartbeat($from);                    $this->handleAuth($from, $data);
+
+                    break;                    break;
+
+                    
+
+                case 'auth':                case 'subscribe':
+
+                    $this->handleAuth($from, $data);                    if (!$this->isAuthenticated($from)) {
+
+                    break;                        $this->sendError($from, "Authentication required");
+
+                        return;
+
+                case 'subscribe':                    }
+
+                    if (!$this->isAuthenticated($from)) {                    $this->handleSubscribe($from, $data);
+
+                        $this->sendError($from, "Authentication required");                    break;
+
+                        return;                    
+
+                    }                case 'order_update':
+
+                    $this->handleSubscribe($from, $data);                    if (!$this->checkPermission($from, ['customer', 'crew', 'admin'])) {
+
+                    break;                        return;
+
+                    }
+
+                case 'order_update':                    $this->handleOrderUpdate($from, $data);
+
+                    if (!$this->checkPermission($from, ['customer', 'crew', 'admin'])) {                    break;
+
+                        return;                    
+
+                    }                case 'status_update':
+
+                    $this->handleOrderUpdate($from, $data);                    if (!$this->checkPermission($from, ['crew', 'admin'])) {
+
+                    break;                        return;
+
+                    }
+
+                case 'status_update':                    $this->handleStatusUpdate($from, $data);
+
+                    if (!$this->checkPermission($from, ['crew', 'admin'])) {                    break;
+
+                        return;                    
+
+                    }                default:
+
+                    $this->handleStatusUpdate($from, $data);                    $this->logger->warning("Unknown message type: {$data['type']}");
+
+                    break;                    $this->sendError($from, "Unknown message type");
+
+            }
+
+                default:        } catch (\JsonException $e) {
+
+                    $this->logger->warning("Unknown message type: {$data['type']}");            $this->logger->error("JSON parsing error: " . $e->getMessage());
+
+                    $this->sendError($from, "Unknown message type");            $this->sendError($from, "Invalid message format");
+
+            }        } catch (\Exception $e) {
+
+        } catch (\JsonException $e) {            $this->logger->error("Message handling error: " . $e->getMessage());
+
+            $this->logger->error("JSON parsing error: " . $e->getMessage());            $this->sendError($from, "Internal server error");
+
+            $this->sendError($from, "Invalid message format");        }
+
+        } catch (\Exception $e) {    }
+
+            $this->logger->error("Message handling error: " . $e->getMessage());    
+
+            $this->sendError($from, "Internal server error");    protected function handleAuth(ConnectionInterface $conn, array $data) {
+
+        }        try {
+
+    }            if (!isset($data['token'])) {
+
+                throw new \Exception("No authentication token provided");
+
+    protected function handleAuth(ConnectionInterface $conn, array $data)            }
+
+    {            
+
+        try {            // Validate token
+
+            if (!isset($data['token'])) {            $tokenData = $this->validateToken($data['token']);
+
+                throw new \Exception("No authentication token provided");            if (!$tokenData) {
+
+            }                throw new \Exception("Invalid authentication token");
+
+            }
+
+            $tokenData = $this->validateToken($data['token']);            
+
+            if (!$tokenData) {            // Store authentication data with expiration
+
+                throw new \Exception("Invalid authentication token");            $this->authTokens[$conn->resourceId] = [
+
+            }                'token' => $data['token'],
+
+                'role' => $tokenData['role'],
+
+            $this->authTokens[$conn->resourceId] = [                'userId' => $tokenData['userId'],
+
+                'token' => $data['token'],                'expiry' => time() + 3600, // 1 hour expiry
+
+                'role' => $tokenData['role'],                'lastActivity' => time(),
+
+                'userId' => $tokenData['userId'],                'sessionId' => bin2hex(random_bytes(16))
+
+                'expiry' => time() + 3600,            ];
+
+                'lastActivity' => time(),            
+
+                'sessionId' => bin2hex(random_bytes(16))            // Set client role
+
+            ];            $this->clientRoles[$conn->resourceId] = $tokenData['role'];
+
+            
+
+            $this->clientRoles[$conn->resourceId] = $tokenData['role'];            // Send success response with session info
+
+            $this->send($conn, [
+
+            $this->send($conn, [                'type' => 'auth_success',
+
+                'type' => 'auth_success',                'role' => $tokenData['role'],
+
+                'role' => $tokenData['role'],                'sessionId' => $this->authTokens[$conn->resourceId]['sessionId'],
+
+                'sessionId' => $this->authTokens[$conn->resourceId]['sessionId'],                'sessionExpiry' => $this->authTokens[$conn->resourceId]['expiry']
+
+                'sessionExpiry' => $this->authTokens[$conn->resourceId]['expiry']            ]);
+
+            ]);            
+
+            $this->logger->info("Client {$conn->resourceId} authenticated successfully as {$tokenData['role']}");
+
+            $this->logger->info("Client {$conn->resourceId} authenticated as {$tokenData['role']}");            
+
+            // Process any queued messages
+
+            if (isset($this->messageQueue[$conn->resourceId])) {            if (isset($this->messageQueue[$conn->resourceId])) {
+
+                $this->processMessageQueue();                $this->processMessageQueue();
+
+            }            }
+
+        } catch (\Exception $e) {            
+
+            $this->logger->error("Authentication failed: " . $e->getMessage());        } catch (\Exception $e) {
+
+            $this->handleAuthFailure($conn, $e->getMessage());            $this->logger->error("Authentication failed: " . $e->getMessage());
+
+        }            $this->handleAuthFailure($conn, $e->getMessage());
+
+    }        }
+
+    }
+
+    protected function handleSubscribe(ConnectionInterface $conn, array $data)    
+
+    {    protected function handleSubscribe($conn, $data) {
+
+        if (!isset($this->authTokens[$conn->resourceId])) {        if (!isset($this->authTokens[$conn->resourceId])) {
+
+            $this->sendError($conn, "Authentication required");            $this->sendError($conn, "Authentication required");
+
+            return;            return;
+
+        }        }
+
+        
+
+        if (!isset($data['channel'])) {        if (!isset($data['channel'])) {
+
+            $this->sendError($conn, "Channel required for subscription");            $this->sendError($conn, "Channel required for subscription");
+
+            return;            return;
+
+        }        }
+
+        
+
+        $channel = $data['channel'];        $channel = $data['channel'];
+
+        if (!isset($this->subscriptions[$channel])) {        if (!isset($this->subscriptions[$channel])) {
+
+            $this->subscriptions[$channel] = new \SplObjectStorage;            $this->subscriptions[$channel] = new \SplObjectStorage;
+
+        }        }
+
+        
+
+        $this->subscriptions[$channel]->attach($conn);        $this->subscriptions[$channel]->attach($conn);
+
+        $this->sendSuccess($conn, "Subscribed to $channel");        $this->sendSuccess($conn, "Subscribed to $channel");
+
+    }    }
+
+    
+
+    protected function handleOrderUpdate(ConnectionInterface $from, array $data)    protected function handleOrderUpdate($from, $data) {
+
+    {        if (!isset($this->authTokens[$from->resourceId])) {
+
+        if (!isset($this->authTokens[$from->resourceId])) {            $this->sendError($from, "Authentication required");
+
+            $this->sendError($from, "Authentication required");            return;
+
+            return;        }
+
+        }        
+
+        if (!isset($data['orderId']) || !isset($data['status'])) {
+
+        if (!isset($data['orderId']) || !isset($data['status'])) {            $this->sendError($from, "Invalid order update data");
+
+            $this->sendError($from, "Invalid order update data");            return;
+
+            return;        }
+
+        }        
+
+        // Broadcast to relevant subscribers
+
+        $this->broadcast('orders', $data, $from);        $this->broadcast('orders', $data, $from);
+
+    }    }
+
+    
+
+    protected function broadcast($channel, $data, $except = null)    protected function broadcast($channel, $data, $except = null) {
+
+    {        if (!isset($this->subscriptions[$channel])) {
+
+        if (!isset($this->subscriptions[$channel])) {            return;
+
+            return;        }
+
+        }        
+
+        foreach ($this->subscriptions[$channel] as $client) {
+
+        foreach ($this->subscriptions[$channel] as $client) {            if ($except !== $client) {
+
+            if ($except !== $client) {                $client->send(json_encode($data));
+
+                $client->send(json_encode($data));            }
+
+            }        }
+
+        }    }
+
+    }    
+
+    protected function verifyAuthToken($token) {
+
+    protected function validateToken($token)        // Implement your token verification logic
+
+    {        return true; // Temporary placeholder
+
+        // TODO: Implement proper token validation    }
+
+        return ['role' => 'customer', 'userId' => 1]; // Temporary for testing    
+
+    }    public function onClose(ConnectionInterface $conn) {
+
+        $this->clients->detach($conn);
+
+    public function onClose(ConnectionInterface $conn)        unset($this->authTokens[$conn->resourceId]);
+
+    {        unset($this->heartbeats[$conn->resourceId]);
+
+        $this->clients->detach($conn);        
+
+        unset($this->authTokens[$conn->resourceId]);        // Remove from all subscriptions
+
+        unset($this->heartbeats[$conn->resourceId]);        foreach ($this->subscriptions as $channel => $subscribers) {
+
+            $subscribers->detach($conn);
+
+        foreach ($this->subscriptions as $channel => $subscribers) {        }
+
+            $subscribers->detach($conn);        
+
+        }        echo "Connection {$conn->resourceId} has disconnected\n";
+
+    }
+
+        $this->logger->info("Connection {$conn->resourceId} closed");    
+
+    }    public function onError(ConnectionInterface $conn, \Exception $e) {
+
+        echo "An error has occurred: {$e->getMessage()}\n";
+
+    public function onError(ConnectionInterface $conn, \Exception $e)        $conn->close();
+
+    {    }
+
+        $this->logger->error("Error: {$e->getMessage()}");    
+
+        $conn->close();    protected function sendError($conn, $message) {
+
+    }        $conn->send(json_encode([
+
+            'type' => 'error',
+
+    protected function send(ConnectionInterface $conn, array $data)            'message' => $message
+
+    {        ]));
+
+        $conn->send(json_encode($data));    }
+
+    }    
+
+    protected function sendSuccess($conn, $message) {
+
+    protected function sendError(ConnectionInterface $conn, string $message)        $conn->send(json_encode([
+
+    {            'type' => 'success',
+
+        $this->send($conn, [            'message' => $message
+
+            'type' => 'error',        ]));
+
+            'message' => $message    }
+
+        ]);
+
+    }    protected function handleGenericMessage($conn, $data) {
+
+        if (!isset($this->authTokens[$conn->resourceId])) {
+
+    protected function sendSuccess(ConnectionInterface $conn, string $message)            $this->sendError($conn, "Authentication required");
+
+    {            return;
+
+        $this->send($conn, [        }
+
+            'type' => 'success',        $this->sendSuccess($conn, "Message received");
+
+            'message' => $message    }
+
+        ]);
+
+    }    protected function handleHeartbeat($conn) {
+
+        $this->heartbeats[$conn->resourceId] = time();
+
+    protected function handleGenericMessage(ConnectionInterface $conn, array $data)    public function cleanup() {
+
+    {        $now = time();
+
+        if (!isset($this->authTokens[$conn->resourceId])) {        foreach ($this->heartbeats as $id => $lastBeat) {
+
+            $this->sendError($conn, "Authentication required");            if ($now - $lastBeat > 30) { // 30 seconds timeout
+
+            return;                foreach ($this->clients as $client) {
+
+        }                    if ($client->resourceId == $id) {
+
+        $this->sendSuccess($conn, "Message received");                        $client->close();
+
+    }                        break;
+
+                    }
+
+    protected function handleHeartbeat(ConnectionInterface $conn)                }
+
+    {            }
+
+        $this->heartbeats[$conn->resourceId] = time();        }
+
+        $this->sendSuccess($conn, "Heartbeat acknowledged");    }
+
+    }
+
+    protected function cleanupExpiredTokens() {
+
+    protected function cleanupExpiredTokens()        $now = time();
+
+    {        foreach ($this->authTokens as $id => $data) {
+
+        $now = time();            if ($now > $data['expiry']) {
+
+        foreach ($this->authTokens as $id => $data) {                unset($this->authTokens[$id]);
+
+            if ($now > $data['expiry']) {            }
+
+                unset($this->authTokens[$id]);        }
+
+            }    }
+
+        }
+
+    }    protected function isAuthenticated(ConnectionInterface $conn) {
+
+        return isset($this->authTokens[$conn->resourceId]);
+
+    protected function isAuthenticated(ConnectionInterface $conn)    }
+
+    {
+
+        return isset($this->authTokens[$conn->resourceId]);    protected function checkPermission(ConnectionInterface $conn, array $allowedRoles) {
+
+    }        if (!isset($this->clientRoles[$conn->resourceId])) {
+
+            $this->sendError($conn, "Not authenticated");
+
+    protected function checkPermission(ConnectionInterface $conn, array $allowedRoles)            return false;
+
+    {        }
+
+        if (!isset($this->clientRoles[$conn->resourceId])) {        if (!in_array($this->clientRoles[$conn->resourceId], $allowedRoles)) {
+
+            $this->sendError($conn, "Not authenticated");            $this->sendError($conn, "Permission denied");
+
+            return false;            return false;
+
+        }        }
+
+        if (!in_array($this->clientRoles[$conn->resourceId], $allowedRoles)) {        return true;
+
+            $this->sendError($conn, "Permission denied");    }
+
+            return false;
+
+        }    protected function handleAuthFailure(ConnectionInterface $conn, string $message) {
+
+        return true;        $this->sendError($conn, $message);
+
+    }        $conn->close();
+
+    }
+
+    protected function handleAuthFailure(ConnectionInterface $conn, string $message)            }
+
+    {        }
+
+        $this->sendError($conn, $message);    }
+
+        $conn->close();}
+    }
+}

@@ -1,21 +1,29 @@
 // websocket-handler.js
-
 class WebSocketHandler {
   constructor() {
+    this.socket = null;
     this.initialized = false;
-    this.orderSocket = null;
-    this.paymentSocket = null;
+
+    // Reconnect logic (per socket type)
     this.reconnectAttempts = {
       order: 0,
       payment: 0,
     };
     this.maxReconnectAttempts = 5;
     this.reconnectDelay = 1000; // Start with 1 second
+    this.reconnectBackoff = 1.5; // Exponential backoff multiplier
+
+    // Authentication
     this.authToken = null;
+    this.role = null;
+
+    // Message queues per socket type
     this.messageQueue = {
       order: [],
       payment: [],
     };
+
+    // Authenticated state per socket type
     this.authenticated = {
       order: false,
       payment: false,
@@ -27,70 +35,172 @@ class WebSocketHandler {
       payment: new Map(),
     };
 
+    // Bind methods
+    this.handleOpen = this.handleOpen.bind(this);
+    this.handleClose = this.handleClose.bind(this);
+    this.handleError = this.handleError.bind(this);
+    this.handleMessage = this.handleMessage.bind(this);
+    this.authenticate = this.authenticate.bind(this);
+    this.handleAuthSuccess = this.handleAuthSuccess.bind(this);
+    this.send = this.send.bind(this);
+    this.scheduleReconnect = this.scheduleReconnect.bind(this);
+    this.pingConnections = this.pingConnections.bind(this);
+
     // Initialize ping interval
-    setInterval(() => this.pingConnections(), 30000);
+    this.pingInterval = setInterval(this.pingConnections, 30000);
   }
 
-  init(authToken) {
+  async init(token = null) {
     if (this.initialized) return;
 
-    this.authToken = authToken;
-    const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const host = location.hostname;
+    try {
+      // Get auth token from parameter, meta tag, or config
+      const metaToken = document.querySelector(
+        'meta[name="auth-token"]'
+      )?.content;
+      const config = window.WS_CONFIG || {};
 
-    // Initialize order socket
-    this.initSocket("order", `${wsProtocol}//${host}:8080`);
+      this.authToken = token || metaToken || config.token;
 
-    // Initialize payment socket
-    this.initSocket("payment", `${wsProtocol}//${host}:8081`);
+      if (!this.authToken) {
+        throw new Error("No authentication token found");
+      }
 
-    this.initialized = true;
+      const wsProtocol =
+        config.secure || window.location.protocol === "https:" ? "wss:" : "ws:";
+      const host = config.host || window.location.hostname;
+      const port = config.port || 8080;
+      const path = config.path ? config.path.replace(/^\/+|\/+$/g, "") : "";
+
+      // Create WebSocket URL for unified server
+      const wsUrl = `${wsProtocol}//${host}:${port}${path ? "/" + path : ""}`;
+      console.log("Initializing WebSocket connection to:", wsUrl);
+
+      // Initialize single unified socket (for order as base)
+      await this.initSocket("order", wsUrl);
+      this.initialized = true;
+    } catch (error) {
+      console.error("Initialization failed:", error);
+      throw error;
+    }
   }
 
   initSocket(type, url) {
-    try {
-      const socket = new WebSocket(url);
-
-      socket.onopen = () => this.handleOpen(type, socket);
-      socket.onclose = () => this.handleClose(type);
-      socket.onerror = (error) => this.handleError(type, error);
-      socket.onmessage = (event) => this.handleMessage(type, event);
-
-      if (type === "order") {
-        this.orderSocket = socket;
-      } else {
-        this.paymentSocket = socket;
-      }
-    } catch (error) {
-      console.error(`Failed to initialize ${type} WebSocket:`, error);
-      this.scheduleReconnect(type);
+    if (!type || !url) {
+      throw new Error("Type and URL are required for socket initialization");
     }
+
+    if (!["order", "payment"].includes(type)) {
+      throw new Error(
+        'Invalid socket type. Must be either "order" or "payment"'
+      );
+    }
+
+    return new Promise((resolve, reject) => {
+      try {
+        console.log(`Initializing ${type} socket connection to ${url}`);
+
+        // Clear existing socket if any
+        const currentSocket =
+          type === "order" ? this.orderSocket : this.paymentSocket;
+        if (currentSocket) {
+          if (
+            currentSocket.readyState === WebSocket.OPEN ||
+            currentSocket.readyState === WebSocket.CONNECTING
+          ) {
+            currentSocket.close(1000, "Reconnecting");
+          }
+          if (type === "order") {
+            this.orderSocket = null;
+          } else {
+            this.paymentSocket = null;
+          }
+        }
+
+        // Create new socket with error handling
+        const socket = new WebSocket(url);
+
+        // Set up connection timeout
+        const connectionTimeout = setTimeout(() => {
+          if (socket.readyState === WebSocket.CONNECTING) {
+            console.error(`${type} WebSocket connection timeout`);
+            socket.close(4000, "Connection timeout");
+            reject(new Error("Connection timeout"));
+          }
+        }, 5000);
+
+        socket.onopen = () => {
+          clearTimeout(connectionTimeout);
+          console.log(`${type} WebSocket connected successfully`);
+          this.handleOpen(type, socket);
+          resolve(socket);
+        };
+
+        socket.onclose = (event) => {
+          clearTimeout(connectionTimeout);
+          console.log(`${type} WebSocket closed:`, event.code, event.reason);
+          this.handleClose(type);
+        };
+
+        socket.onerror = (error) => {
+          clearTimeout(connectionTimeout);
+          console.error(`${type} WebSocket error:`, error);
+          this.handleError(type, error);
+          reject(error);
+        };
+
+        socket.onmessage = (event) => {
+          try {
+            const data = JSON.parse(event.data);
+            console.debug(`${type} WebSocket message:`, data);
+            this.handleMessage(type, { data: JSON.stringify(data) });
+          } catch (error) {
+            console.error(`Failed to parse ${type} WebSocket message:`, error);
+            this.handleError(type, error);
+          }
+        };
+
+        // Store socket reference
+        if (type === "order") {
+          this.orderSocket = socket;
+        } else {
+          this.paymentSocket = socket;
+        }
+      } catch (error) {
+        console.error(`Failed to initialize ${type} WebSocket:`, error);
+        this.handleError(type, error);
+        this.scheduleReconnect(type);
+        reject(error);
+      }
+    });
   }
 
   handleOpen(type, socket) {
     console.log(`${type} WebSocket connected`);
     this.reconnectAttempts[type] = 0;
-
-    // Authenticate immediately after connection
     this.authenticate(type);
-
-    // Trigger callbacks
     this.triggerCallback(type, "connect");
   }
 
   handleClose(type) {
     console.log(`${type} WebSocket disconnected`);
-
-    // Trigger callbacks
+    this.authenticated[type] = false;
     this.triggerCallback(type, "disconnect");
-
-    // Attempt to reconnect
     this.scheduleReconnect(type);
   }
 
   handleError(type, error) {
     console.error(`${type} WebSocket error:`, error);
     this.triggerCallback(type, "error", error);
+
+    const socket = type === "order" ? this.orderSocket : this.paymentSocket;
+    if (
+      socket &&
+      socket.readyState !== WebSocket.CLOSING &&
+      socket.readyState !== WebSocket.CLOSED
+    ) {
+      socket.close();
+    }
   }
 
   handleMessage(type, event) {
@@ -98,13 +208,16 @@ class WebSocketHandler {
       const data = JSON.parse(event.data);
       console.debug(`${type} message received:`, data);
 
+      // Reset reconnect attempts on successful message
+      this.reconnectAttempts[type] = 0;
+
       switch (data.type) {
         case "auth_success":
           this.handleAuthSuccess(type, data);
           break;
 
         case "pong":
-          // Update connection health status
+          // Handle pong response
           break;
 
         case "order_update":
@@ -127,6 +240,7 @@ class WebSocketHandler {
       }
     } catch (error) {
       console.error(`Failed to handle ${type} message:`, error);
+      this.handleError(type, error);
     }
   }
 
@@ -136,17 +250,24 @@ class WebSocketHandler {
       return;
     }
 
-    this.send(type, {
-      type: "authenticate",
-      token: this.authToken,
-    });
+    console.log(`Authenticating ${type} WebSocket connection...`);
+
+    try {
+      this.send(type, {
+        type: "authenticate",
+        token: this.authToken,
+        client: "customer",
+        timestamp: new Date().toISOString(),
+      });
+    } catch (error) {
+      console.error(`Authentication failed for ${type}:`, error);
+      this.handleError(type, error);
+    }
   }
 
   handleAuthSuccess(type, data) {
     console.log(`${type} WebSocket authenticated`);
     this.authenticated[type] = true;
-
-    // Trigger authenticated callback
     this.triggerCallback(type, "authenticated", data);
 
     // Flush any queued messages
@@ -159,25 +280,47 @@ class WebSocketHandler {
     }
 
     if (type === "order") {
-      // Subscribe to order updates after authentication
       this.send(type, { type: "subscribe_orders" });
+    }
+  }
+
+  flushMessageQueue(type) {
+    while (this.messageQueue[type].length > 0) {
+      const message = this.messageQueue[type].shift();
+      this.send(type, message);
     }
   }
 
   send(type, data) {
     const socket = type === "order" ? this.orderSocket : this.paymentSocket;
 
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify(data));
-    } else {
-      console.error(`Cannot send message: ${type} WebSocket is not connected`);
-      throw new Error("WebSocket not connected");
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      console.warn(`${type} WebSocket is not connected, queueing message`);
+      this.messageQueue[type].push(data);
+
+      if (!this.reconnectAttempts[type]) {
+        this.scheduleReconnect(type);
+      }
+      return;
+    }
+
+    try {
+      const message = JSON.stringify(data);
+      socket.send(message);
+    } catch (error) {
+      console.error(`Error sending message on ${type} WebSocket:`, error);
+      this.messageQueue[type].push(data);
+      this.handleError(type, error);
     }
   }
 
   scheduleReconnect(type) {
     if (this.reconnectAttempts[type] >= this.maxReconnectAttempts) {
       console.error(`Max reconnection attempts reached for ${type}`);
+      this.triggerCallback(type, "maxRetriesReached", {
+        type,
+        attempts: this.reconnectAttempts[type],
+      });
       return;
     }
 
@@ -187,20 +330,34 @@ class WebSocketHandler {
 
     setTimeout(() => {
       this.reconnectAttempts[type]++;
-      const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-      const host = location.hostname;
-      const port = type === "order" ? "8080" : "8081";
+      const config = window.WS_CONFIG || {};
+      const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const host = config.host || window.location.hostname;
+      const port =
+        type === "order" ? config.port || "8080" : config.paymentPort || "8081";
+      const path = config.path ? "/" + config.path.replace(/^\//, "") : "";
 
-      this.initSocket(type, `${wsProtocol}//${host}:${port}`);
+      this.initSocket(type, `${wsProtocol}//${host}:${port}${path}`).catch(
+        (error) => {
+          console.error(`Failed to reconnect ${type} socket:`, error);
+          this.triggerCallback(type, "reconnectFailed", {
+            error,
+            attempt: this.reconnectAttempts[type],
+          });
+        }
+      );
     }, delay);
   }
 
   pingConnections() {
     ["order", "payment"].forEach((type) => {
-      try {
-        this.send(type, { type: "ping" });
-      } catch (error) {
-        // Connection might be closed, ignore
+      const socket = type === "order" ? this.orderSocket : this.paymentSocket;
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        try {
+          this.send(type, { type: "ping" });
+        } catch (error) {
+          console.debug(`Failed to ping ${type} connection:`, error);
+        }
       }
     });
   }
@@ -230,21 +387,68 @@ class WebSocketHandler {
       });
     }
   }
+
+  disconnect() {
+    if (this.socket) {
+      this.socket.close();
+      this.initialized = false;
+      console.log("Customer WebSocket manually disconnected");
+    }
+  }
+
+  destroy() {
+    clearInterval(this.pingInterval);
+
+    ["order", "payment"].forEach((type) => {
+      const socket = type === "order" ? this.orderSocket : this.paymentSocket;
+      if (socket) {
+        try {
+          socket.close(1000, "Connection closed by user");
+        } catch (error) {
+          console.error(`Error closing ${type} socket:`, error);
+        }
+      }
+    });
+
+    this.orderSocket = null;
+    this.paymentSocket = null;
+    this.initialized = false;
+    this.messageQueue.order = [];
+    this.messageQueue.payment = [];
+    this.callbacks.order.clear();
+    this.callbacks.payment.clear();
+  }
+
+  static initialize() {
+    if (!window.wsHandler) {
+      window.wsHandler = new WebSocketHandler();
+
+      const metaToken = document.querySelector(
+        'meta[name="auth-token"]'
+      )?.content;
+      const config = window.WS_CONFIG || {};
+      const token = metaToken || config.token;
+
+      if (token) {
+        window.wsHandler.init(token).catch((error) => {
+          console.error("Failed to initialize WebSocket handler:", error);
+        });
+      } else {
+        console.error("No authentication token found");
+      }
+    }
+    return window.wsHandler;
+  }
 }
 
-// Create global instance
-window.wsHandler = new WebSocketHandler();
+// Optionally expose a global disconnect function
+window.customerDisconnectWebSocket = function () {
+  if (window.wsHandler) {
+    window.wsHandler.disconnect();
+  }
+};
 
 // Initialize when document is ready
-document.addEventListener("DOMContentLoaded", () => {
-  // Get auth token from meta tag or localStorage
-  const authToken =
-    document.querySelector('meta[name="auth-token"]')?.content ||
-    localStorage.getItem("auth-token");
-
-  if (authToken) {
-    window.wsHandler.init(authToken);
-  } else {
-    console.error("No authentication token found");
-  }
-});
+document.addEventListener("DOMContentLoaded", () =>
+  WebSocketHandler.initialize()
+);

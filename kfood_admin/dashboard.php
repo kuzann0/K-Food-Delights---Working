@@ -959,5 +959,8 @@ include 'includes/header_common.php';
             }
         });
     </script>
+    <script src="/js/core/config-manager.js"></script>
+    <script src="/js/websocket-config.js"></script>
+    <script src="/js/websocket-handler.js"></script>
 </body>
 </html>

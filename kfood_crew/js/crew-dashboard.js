@@ -1,34 +1,242 @@
-class OrderManager {
+"use strict";
+
+class ConnectionStatusIndicator {
+  constructor(elementId) {
+    this.element = document.getElementById(elementId);
+    if (!this.element) {
+      console.error("Element with ID " + elementId + " not found");
+      return;
+    }
+  }
+
+  updateStatus(status, message = "") {
+    if (!this.element) return;
+
+    // Remove existing status classes
+    this.element.classList.remove(
+      "connected",
+      "disconnected",
+      "connecting",
+      "error",
+      "fallback"
+    );
+
+    // Add new status class
+    this.element.classList.add(status);
+
+    // Update status message
+    const icon = '<i class="fas fa-circle"></i>';
+    const statusText = message ? status + ": " + message : status;
+    this.element.innerHTML = icon + "<span>" + statusText + "</span>";
+  }
+}
+
+class CrewDashboard {
+  constructor() {
+    this.wsClient = null;
+    this.orderHandler = null;
+    this.pollingManager = null;
+    this.config = null;
+    this.connectionStatus = new ConnectionStatusIndicator("connection-status");
+    this.orders = new Map();
+    this.currentFilter = "all";
+  }
+
+  async initialize() {
+    try {
+      // Load configuration
+      this.config = await this.loadConfig();
+
+      // Initialize WebSocket
+      this.wsClient = new CoreWebSocket(this.config.websocket);
+
+      // Initialize order handler
+      this.orderHandler = new OrderHandler(this.wsClient);
+
+      // Initialize polling manager as fallback
+      this.pollingManager = new PollingManager(this.config);
+
+      // Set up event listeners
+      this.setupEventHandlers();
+    } catch (error) {
+      console.error("Dashboard initialization error:", error);
+      this.handleInitError(error);
+    }
+  }
+
+  async loadConfig() {
+    try {
+      const response = await fetch("/api/get-ajax-config.php", {
+        credentials: "include",
+        headers: {
+          "X-Requested-With": "XMLHttpRequest",
+        },
+      });
+
+      if (!response.ok) {
+        throw new Error("Config load failed: " + response.status);
+      }
+
+      const config = await response.json();
+      if (!config.auth || !config.auth.token) {
+        throw new Error("No WebSocket authentication token found");
+      }
+
+      return config;
+    } catch (error) {
+      console.error("Config load error:", error);
+      throw error;
+    }
+  }
+
+  setupEventHandlers() {
+    // WebSocket connection events
+    this.wsClient.on("open", () => {
+      this.connectionStatus.updateStatus("connected", "Connected to server");
+      if (this.pollingManager) {
+        this.pollingManager.stopAll();
+      }
+    });
+
+    this.wsClient.on("close", () => {
+      this.connectionStatus.updateStatus("disconnected", "Connection lost");
+      this.startPolling();
+    });
+
+    this.wsClient.on("error", (error) => {
+      console.error("WebSocket error:", error);
+      this.connectionStatus.updateStatus("error", "Connection error");
+    });
+
+    // Order events
+    if (this.orderHandler) {
+      this.orderHandler.on("orderCreated", this.handleNewOrder.bind(this));
+      this.orderHandler.on("orderUpdated", this.handleOrderUpdate.bind(this));
+      this.orderHandler.on("statusUpdated", this.handleStatusUpdate.bind(this));
+    }
+  }
+
+  startPolling() {
+    if (
+      !this.config ||
+      !this.config.polling ||
+      !this.config.polling.enabled ||
+      !this.pollingManager
+    )
+      return;
+    this.connectionStatus.updateStatus("fallback", "Using polling fallback");
+    this.pollingManager.start();
+  }
+}
+
+window.ConnectionStatusIndicator = ConnectionStatusIndicator;
+
+class CrewDashboard {
   constructor() {
     this.orders = new Map();
     this.currentFilter = "all";
-    this.lastUpdate = null;
-    this.wsManager = null;
-    this.pollInterval = null;
+    this.wsClient = null;
+    this.pollManager = null;
+    this.connectionStatus = new ConnectionStatusIndicator(
+      "crew-connection-status"
+    );
+    this.retryCount = 0;
+    this.maxRetries = 3;
+    this.isInitialized = false;
+    this.pendingUpdates = new Map();
+
+    // Bind methods to this
+    this.handleNewOrder = this.handleNewOrder.bind(this);
+    this.handleOrderUpdate = this.handleOrderUpdate.bind(this);
+    this.handleConnectionChange = this.handleConnectionChange.bind(this);
+
     this.init();
   }
 
-  init() {
-    // Initialize AJAX polling before other operations
-    this.initializePolling()
-      .then(() => {
-        this.setupEventListeners();
-        this.loadOrders();
-      })
-      .catch((error) => {
-        console.error("Failed to initialize WebSocket:", error);
-        if (window.notifications) {
-          window.notifications.error(
-            "Connection error. Falling back to polling."
-          );
-        }
-        this.startPolling();
+  async init() {
+    try {
+      // Initialize both WebSocket and polling
+      await Promise.all([this.initializeWebSocket(), this.initializePolling()]);
+
+      this.setupEventListeners();
+      await this.loadOrders();
+      this.isInitialized = true;
+    } catch (error) {
+      console.error("Initialization error:", error);
+      this.handleConnectionError(error);
+    }
+  }
+
+  async initializeWebSocket() {
+    try {
+      this.connectionStatus.updateStatus("connecting");
+
+      // Get auth token
+      const metaToken = document.querySelector(
+        'meta[name="auth-token"]'
+      )?.content;
+      if (!metaToken) {
+        throw new Error("No WebSocket authentication token found");
+      }
+
+      // Initialize WebSocket handler
+      this.wsClient = new WebSocketClient();
+
+      // Set up event listeners
+      this.wsClient.on("connect", () => {
+        this.connectionStatus.updateStatus("connected");
+        this.handleConnectionChange(true);
       });
+
+      this.wsClient.on("disconnect", () => {
+        this.connectionStatus.updateStatus("disconnected");
+        this.handleConnectionChange(false);
+      });
+
+      this.wsClient.on("error", (error) => {
+        this.connectionStatus.updateStatus("error", error.message);
+        this.handleConnectionError(error);
+      });
+
+      this.wsClient.on("new_order", this.handleNewOrder);
+      this.wsClient.on("order_status_update", this.handleOrderUpdate);
+
+      await this.wsClient.init(metaToken);
+      return true;
+    } catch (error) {
+      console.error("WebSocket initialization error:", error);
+      this.connectionStatus.updateStatus(
+        "error",
+        "Failed to initialize WebSocket"
+      );
+      throw error;
+    }
+  }
+
+  handleConnectionChange(isConnected) {
+    if (isConnected) {
+      // Switch to WebSocket mode
+      this.stopPolling();
+      this.loadOrders(); // Refresh orders when connection is established
+    } else {
+      // Switch to polling mode
+      this.startPolling();
+    }
+  }
+
+  handleConnectionError(error) {
+    console.error("Connection error:", error);
+    if (window.notifications) {
+      window.notifications.error(
+        "Connection error. Falling back to polling mode."
+      );
+    }
+    this.connectionStatus.updateStatus("fallback", "Using polling fallback");
+    this.startPolling();
   }
 
   async initializePolling() {
     try {
-      // Get AJAX configuration
       const configResponse = await fetch("api/get-ajax-config.php");
       const config = await configResponse.json();
 
@@ -41,12 +249,13 @@ class OrderManager {
         interval: config.pollInterval || 5000,
         maxRetries: config.maxRetries || 5,
         retryDelay: config.retryDelay || 3000,
-        debug: true,
+        debug: config.debug || true,
         active: true,
-        pollTimer: null
+        pollTimer: null,
+        lastPollTime: 0,
+        consecutiveErrors: 0,
       };
 
-      await this.startPolling();
       return true;
     } catch (error) {
       console.error("Polling initialization error:", error);
@@ -54,65 +263,77 @@ class OrderManager {
     }
   }
 
-  async startPolling() {
-    if (!this.pollManager) {
-      throw new Error("Poll manager not initialized");
+  startPolling() {
+    if (this.wsClient?.isConnected) {
+      console.log("WebSocket is connected, no need for polling");
+      return;
     }
 
-    // Start polling
-    const poll = async () => {
-      try {
-        // Check for new orders
-        const response = await fetch("api/check-orders.php");
-        const data = await response.json();
+    if (this.pollManager?.pollTimer) {
+      clearTimeout(this.pollManager.pollTimer);
+    }
 
-        if (data.success) {
-          if (data.hasNewOrders) {
-            await this.handleNewOrder(data.orders);
-            if (window.notifications) {
-              window.notifications.info("New order received!");
-            }
-          }
-        } else {
-          throw new Error(data.message || "Failed to check for new orders");
+    const poll = async () => {
+      if (!this.pollManager.active) return;
+
+      try {
+        const now = Date.now();
+        if (now - this.pollManager.lastPollTime < this.pollManager.interval) {
+          return;
         }
+
+        await this.loadOrders();
+        this.pollManager.lastPollTime = now;
+        this.pollManager.consecutiveErrors = 0;
       } catch (error) {
         console.error("Polling error:", error);
-        this.handlePollingError(error);
+        this.pollManager.consecutiveErrors++;
+
+        if (this.pollManager.consecutiveErrors >= this.pollManager.maxRetries) {
+          this.handlePollingError(new Error("Max polling retries reached"));
+          return;
+        }
       }
 
-      // Schedule next poll if still active
-      if (this.pollManager.active) {
-        this.pollManager.pollTimer = setTimeout(poll, this.pollManager.interval);
-      }
+      this.pollManager.pollTimer = setTimeout(poll, this.pollManager.interval);
     };
 
-    // Start initial poll
     poll();
-    });
+    console.log(
+      "Started polling for orders with interval:",
+      this.pollManager.interval
+    );
+  }
 
-    this.wsManager.on("orderUpdated", (data) => {
-      try {
-        if (!this.validateOrderUpdate(data)) {
-          throw new Error("Invalid order update received");
-        }
-        this.handleOrderUpdate(data);
-      } catch (error) {
-        console.error("Error handling order update:", error);
+  stopPolling() {
+    if (this.pollManager) {
+      this.pollManager.active = false;
+      if (this.pollManager.pollTimer) {
+        clearTimeout(this.pollManager.pollTimer);
+        this.pollManager.pollTimer = null;
       }
-    });
+    }
+    console.log("Stopped polling");
+  }
 
-    // Subscribe as crew member
-    this.wsManager.send({
-      type: "subscribe",
-      role: "crew",
-    });
+  handlePollingError(error) {
+    console.error("Polling error:", error);
+    this.connectionStatus.updateStatus("error", "Polling failed");
+    this.stopPolling();
+
+    if (window.notifications) {
+      window.notifications.error(
+        "Failed to fetch updates. Please refresh the page."
+      );
+    }
   }
 
   validateOrderData(data) {
-    if (!data || typeof data !== "object") return false;
+    if (!data || typeof data !== "object") {
+      return false;
+    }
 
-    const required = ["orderId", "customerInfo", "items", "amounts", "status"];
+    const required = ["id", "customer_name", "items"];
     return required.every((field) => {
       if (!data[field]) {
         console.error(`Missing required field: ${field}`);
@@ -126,34 +347,30 @@ class OrderManager {
     if (!data || typeof data !== "object") return false;
 
     const required = ["orderId", "status", "timestamp"];
-    return required.every((field) => {
+    const result = required.every((field) => {
       if (!data[field]) {
         console.error(`Missing required field in update: ${field}`);
         return false;
       }
       return true;
     });
-  }
 
-  startPolling() {
-    if (this.pollInterval) {
-      clearInterval(this.pollInterval);
+    // Additional validation for status field
+    if (result && data.status) {
+      const validStatuses = [
+        "pending",
+        "accepted",
+        "preparing",
+        "ready",
+        "completed",
+      ];
+      if (!validStatuses.includes(data.status)) {
+        console.error(`Invalid status value: ${data.status}`);
+        return false;
+      }
     }
 
-    // Initial load
-    this.loadOrders();
-
-    // Start polling every 30 seconds
-    this.pollInterval = setInterval(() => this.loadOrders(), 30000);
-    console.log("Fallback: Started polling for orders");
-  }
-
-  stopPolling() {
-    if (this.pollInterval) {
-      clearInterval(this.pollInterval);
-      this.pollInterval = null;
-      console.log("Stopped polling");
-    }
+    return result;
   }
 
   async loadOrders() {
@@ -170,31 +387,56 @@ class OrderManager {
         throw new Error(data.message || "Failed to load orders");
       }
 
-      // Clear existing orders
-      this.orders.clear();
-
-      // Process and add new orders
-      data.orders.forEach((order) => {
-        this.orders.set(order.id, order);
-      });
-
+      this.updateOrders(data.orders);
       this.renderOrders();
-      this.lastUpdate = new Date();
+
+      return true;
     } catch (error) {
       console.error("Error loading orders:", error);
-      if (window.notifications) {
-        window.notifications.error(
-          "Failed to load orders. Please refresh the page."
-        );
+      throw error;
+    }
+  }
+
+  updateOrders(newOrders) {
+    // Clear old orders that aren't in the new set
+    const newOrderIds = new Set(newOrders.map((o) => o.id));
+    for (const [orderId, order] of this.orders) {
+      if (!newOrderIds.has(orderId)) {
+        this.orders.delete(orderId);
       }
     }
+
+    // Update or add new orders
+    newOrders.forEach((order) => {
+      if (!this.validateOrderData(order)) {
+        console.error("Invalid order data:", order);
+        return;
+      }
+
+      const existing = this.orders.get(order.id);
+      if (existing) {
+        // Only update if the order has changed
+        if (order.updated_at !== existing.updated_at) {
+          this.orders.set(order.id, order);
+        }
+      } else {
+        this.orders.set(order.id, order);
+        this.handleNewOrder(order);
+      }
+    });
   }
 
   handleNewOrder(order) {
     if (!this.orders.has(order.id)) {
+      if (!this.validateOrderData(order)) {
+        console.error("Invalid new order data:", order);
+        return;
+      }
+
       this.orders.set(order.id, order);
       this.renderOrders();
       this.playNotificationSound();
+
       if (window.notifications) {
         window.notifications.info(`New order received: #${order.number}`);
       }
@@ -202,18 +444,34 @@ class OrderManager {
   }
 
   handleOrderUpdate(update) {
-    const order = this.orders.get(update.id);
+    if (!this.validateOrderUpdate(update)) {
+      console.error("Invalid order update:", update);
+      return;
+    }
+
+    const order = this.orders.get(update.orderId);
     if (order) {
-      Object.assign(order, update);
+      order.status = update.status;
+      order.updated_at = update.timestamp || new Date().toISOString();
       this.renderOrders();
+
       if (window.notifications) {
-        window.notifications.info(`Order #${order.number} updated`);
+        window.notifications.info(
+          `Order #${order.number} updated to ${update.status}`
+        );
       }
     }
   }
 
   playNotificationSound() {
-    // Add sound notification logic here if needed
+    try {
+      const audio = new Audio("/assets/sounds/notification.mp3");
+      audio.play().catch((error) => {
+        console.warn("Could not play notification sound:", error);
+      });
+    } catch (error) {
+      console.warn("Notification sound not supported:", error);
+    }
   }
 
   setupEventListeners() {
@@ -256,10 +514,12 @@ class OrderManager {
 
     container.innerHTML = "";
 
-    const filteredOrders = Array.from(this.orders.values()).filter(
-      (order) =>
-        this.currentFilter === "all" || order.status === this.currentFilter
-    );
+    const filteredOrders = Array.from(this.orders.values())
+      .filter(
+        (order) =>
+          this.currentFilter === "all" || order.status === this.currentFilter
+      )
+      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
 
     if (filteredOrders.length === 0) {
       container.innerHTML = `
@@ -274,11 +534,9 @@ class OrderManager {
       return;
     }
 
-    filteredOrders
-      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
-      .forEach((order) => {
-        container.appendChild(this.createOrderCard(order));
-      });
+    filteredOrders.forEach((order) => {
+      container.appendChild(this.createOrderCard(order));
+    });
   }
 
   createOrderCard(order) {
@@ -311,8 +569,7 @@ class OrderManager {
         `;
 
     // Add event listeners for action buttons
-    const actionButtons = card.querySelectorAll(".action-btn");
-    actionButtons.forEach((btn) => {
+    card.querySelectorAll(".action-btn").forEach((btn) => {
       btn.addEventListener("click", () =>
         this.handleOrderAction(btn.dataset.action, order.id)
       );
@@ -328,6 +585,13 @@ class OrderManager {
             <div class="order-item">
                 <span class="item-name">${item.name}</span>
                 <span class="item-quantity">x${item.quantity}</span>
+                ${
+                  item.special_instructions
+                    ? `
+                    <span class="item-instructions">${item.special_instructions}</span>
+                `
+                    : ""
+                }
             </div>
         `
       )
@@ -353,8 +617,8 @@ class OrderManager {
         break;
       case "ready":
         buttons.push(`
-                    <button class="action-btn deliver" data-action="deliver" data-order-id="${order.id}">
-                        <i class="fas fa-motorcycle"></i> Mark Delivered
+                    <button class="action-btn complete" data-action="complete" data-order-id="${order.id}">
+                        <i class="fas fa-check-circle"></i> Complete
                     </button>
                 `);
         break;
@@ -363,106 +627,113 @@ class OrderManager {
   }
 
   async handleOrderAction(action, orderId) {
-    try {
-      const response = await fetch("api/update_order_status.php", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          order_id: orderId,
-          action: action,
-        }),
-      });
+    const retryDelay = 1000; // 1 second
+    const maxRetries = 3;
+    let attempt = 0;
 
-      if (!response.ok) {
-        throw new Error("Failed to update order status");
-      }
+    const updateStatus = async () => {
+      try {
+        // Add to pending updates
+        this.pendingUpdates.set(orderId, { action, timestamp: Date.now() });
 
-      const result = await response.json();
-
-      if (!result.success) {
-        throw new Error(result.message || "Failed to update order");
-      }
-
-      // Update local order status
-      const order = this.orders.get(orderId);
-      if (order) {
-        order.status = result.new_status;
-        this.renderOrders();
-      }
-
-      if (window.notifications) {
-        window.notifications.success(
-          `Order #${order.number} ${action}ed successfully`
-        );
-      }
-
-      // Notify via WebSocket if connected
-      if (this.wsManager) {
-        this.wsManager.emit("order_update", {
-          order_id: orderId,
-          status: result.new_status,
+        const response = await fetch("api/update-order-status.php", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            orderId: orderId,
+            status: action,
+          }),
         });
+
+        if (!response.ok) {
+          throw new Error(`HTTP error! status: ${response.status}`);
+        }
+
+        const result = await response.json();
+        if (!result.success) {
+          throw new Error(result.message || "Failed to update order");
+        }
+
+        // Update local order status
+        const order = this.orders.get(orderId);
+        if (order) {
+          order.status = result.status;
+          order.updated_at = new Date().toISOString();
+          this.renderOrders();
+
+          if (window.notifications) {
+            window.notifications.success(
+              `Order #${order.number} ${action}ed successfully`
+            );
+          }
+
+          // Notify via WebSocket if connected
+          if (this.wsClient?.isConnected) {
+            this.wsClient.send({
+              type: "order_update",
+              orderId: orderId,
+              status: result.status,
+              timestamp: order.updated_at,
+            });
+          }
+        }
+
+        // Remove from pending updates
+        this.pendingUpdates.delete(orderId);
+        return true;
+      } catch (error) {
+        console.error(
+          `Error updating order (attempt ${attempt + 1}/${maxRetries}):`,
+          error
+        );
+
+        if (attempt < maxRetries - 1) {
+          attempt++;
+          await new Promise((resolve) =>
+            setTimeout(resolve, retryDelay * attempt)
+          );
+          return updateStatus();
+        }
+
+        // Remove from pending updates
+        this.pendingUpdates.delete(orderId);
+
+        if (window.notifications) {
+          window.notifications.error(
+            `Failed to update order after ${maxRetries} attempts. Please try again.`
+          );
+        }
+        throw error;
       }
+    };
+
+    try {
+      const actionButton = document.querySelector(
+        `[data-action="${action}"][data-order-id="${orderId}"]`
+      );
+      if (actionButton) {
+        actionButton.disabled = true;
+        actionButton.classList.add("loading");
+      }
+
+      await updateStatus();
     } catch (error) {
-      console.error("Error updating order:", error);
-      if (window.notifications) {
-        window.notifications.error("Failed to update order. Please try again.");
+      console.error("Failed to update order status:", error);
+    } finally {
+      const actionButton = document.querySelector(
+        `[data-action="${action}"][data-order-id="${orderId}"]`
+      );
+      if (actionButton) {
+        actionButton.disabled = false;
+        actionButton.classList.remove("loading");
       }
     }
   }
 }
 
-// Initialize the order manager when the DOM is ready
+// Initialize the dashboard when the DOM is ready
 document.addEventListener("DOMContentLoaded", () => {
-  window.orderManager = new OrderManager();
+  window.crewDashboard = new CrewDashboard();
 });
-
-// Modal Functions
-function viewOrderDetails(orderId) {
-  const order = window.orderManager.orders.get(orderId);
-  if (!order) return;
-
-  const modal = document.getElementById("orderModal");
-  modal.querySelector(".modal-content").innerHTML = `
-        <div class="modal-header">
-            <h2>Order #${order.order_id}</h2>
-            <button class="modal-close" onclick="closeModal()">&times;</button>
-        </div>
-        <div class="modal-body">
-            <div class="customer-info">
-                <h3>Customer Information</h3>
-                <p><strong>Name:</strong> ${order.customer_name}</p>
-                <p><strong>Phone:</strong> ${order.customer_phone}</p>
-                <p><strong>Address:</strong> ${order.delivery_address}</p>
-            </div>
-            <div class="order-details">
-                <h3>Order Items</h3>
-                ${order.items
-                  .map(
-                    (item) => `
-                    <div class="detail-item">
-                        <span>${item.name}</span>
-                        <span>×${item.quantity}</span>
-                        <span>₱${(item.price * item.quantity).toFixed(2)}</span>
-                    </div>
-                `
-                  )
-                  .join("")}
-                <div class="order-total">
-                    <strong>Total:</strong> ₱${order.total.toFixed(2)}
-                </div>
-            </div>
-            <div class="order-notes">
-                <h3>Special Instructions</h3>
-                <p>${order.special_instructions || "None"}</p>
-            </div>
-        </div>
-    `;
-  modal.style.display = "block";
-}
-
-function closeModal() {
-  document.getElementById("orderModal").style.display = "none";
-}

@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>WebSocket Test</title>
+    <style>
+      #messages {
+        height: 300px;
+        overflow-y: auto;
+        border: 1px solid #ccc;
+        padding: 10px;
+        margin: 10px 0;
+      }
+      .message {
+        margin: 5px 0;
+      }
+      .sent {
+        color: blue;
+      }
+      .received {
+        color: green;
+      }
+      .error {
+        color: red;
+      }
+    </style>
+  </head>
+  <body>
+    <h2>K-Food Delights WebSocket Test</h2>
+    <div>
+      <label>Status: </label>
+      <span id="status">Disconnected</span>
+    </div>
+    <div>
+      <button onclick="connect()">Connect</button>
+      <button onclick="disconnect()">Disconnect</button>
+    </div>
+    <div>
+      <h3>Authentication</h3>
+      <input type="text" id="token" placeholder="Auth Token" />
+      <select id="clientType">
+        <option value="customer">Customer</option>
+        <option value="crew">Crew</option>
+        <option value="admin">Admin</option>
+      </select>
+      <button onclick="authenticate()">Authenticate</button>
+    </div>
+    <div>
+      <h3>Test Messages</h3>
+      <select id="messageType">
+        <option value="heartbeat">Heartbeat</option>
+        <option value="order_update">Order Update</option>
+        <option value="status_update">Status Update</option>
+      </select>
+      <button onclick="sendTestMessage()">Send</button>
+    </div>
+    <div id="messages"></div>
+
+    <script>
+      let ws = null;
+      const messagesDiv = document.getElementById("messages");
+      const statusSpan = document.getElementById("status");
+
+      function log(message, type = "normal") {
+        const div = document.createElement("div");
+        div.className = `message ${type}`;
+        div.textContent = `${new Date().toLocaleTimeString()} - ${message}`;
+        messagesDiv.appendChild(div);
+        messagesDiv.scrollTop = messagesDiv.scrollHeight;
+      }
+
+      function connect() {
+        if (ws) {
+          log("Already connected", "error");
+          return;
+        }
+
+        try {
+          ws = new WebSocket("ws://localhost:8080");
+
+          ws.onopen = () => {
+            statusSpan.textContent = "Connected";
+            log("Connected to server");
+          };
+
+          ws.onclose = () => {
+            statusSpan.textContent = "Disconnected";
+            log("Disconnected from server");
+            ws = null;
+          };
+
+          ws.onerror = (error) => {
+            log("WebSocket error: " + error.message, "error");
+          };
+
+          ws.onmessage = (event) => {
+            try {
+              const data = JSON.parse(event.data);
+              log("Received: " + JSON.stringify(data), "received");
+            } catch (e) {
+              log("Received invalid JSON: " + event.data, "error");
+            }
+          };
+        } catch (error) {
+          log("Connection error: " + error.message, "error");
+        }
+      }
+
+      function disconnect() {
+        if (ws) {
+          ws.close();
+          ws = null;
+          statusSpan.textContent = "Disconnected";
+          log("Manually disconnected");
+        }
+      }
+
+      function authenticate() {
+        if (!ws) {
+          log("Not connected", "error");
+          return;
+        }
+
+        const token = document.getElementById("token").value;
+        const clientType = document.getElementById("clientType").value;
+
+        const authMessage = {
+          type: "authenticate",
+          token: token,
+          clientType: clientType,
+        };
+
+        ws.send(JSON.stringify(authMessage));
+        log("Sent authentication request", "sent");
+      }
+
+      function sendTestMessage() {
+        if (!ws) {
+          log("Not connected", "error");
+          return;
+        }
+
+        const messageType = document.getElementById("messageType").value;
+        let message = { type: messageType };
+
+        // Add sample data based on message type
+        switch (messageType) {
+          case "order_update":
+            message.order = {
+              id: "TEST-" + Date.now(),
+              status: "pending",
+              items: [{ name: "Test Item", quantity: 1, price: 10.0 }],
+            };
+            break;
+          case "status_update":
+            message.status = "ready";
+            message.orderId = "TEST-" + Date.now();
+            break;
+        }
+
+        ws.send(JSON.stringify(message));
+        log("Sent: " + JSON.stringify(message), "sent");
+      }
+    </script>
+  </body>
+</html>

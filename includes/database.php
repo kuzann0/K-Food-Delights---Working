@@ -16,58 +16,83 @@ define('DB_MAX_CONNECTIONS', 100);
 define('DB_IDLE_TIMEOUT', 300); // 5 minutes
 define('DB_ERROR_LOG_PATH', __DIR__ . '/../logs/database_errors.log');
 
-// Connection initialization function
-function initDatabaseConnection() {
+// PDO Connection initialization function
+function initPDOConnection(): PDO {
     $attempts = 0;
+    $dsn = "mysql:host=" . DB_HOST . 
+           ";dbname=" . DB_NAME . 
+           ";charset=" . DB_CHARSET;
+    
+    $options = [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_TIMEOUT => DB_CONNECT_TIMEOUT,
+        PDO::MYSQL_ATTR_INIT_COMMAND => "SET time_zone = '+08:00'"
+    ];
+
     while ($attempts < DB_RETRY_ATTEMPTS) {
         try {
-            $conn = new mysqli(DB_HOST, DB_USER, DB_PASS, DB_NAME);
-            
-            if (!$conn->connect_error) {
-                // Set character set and timezone
-                $conn->set_charset(DB_CHARSET);
-                $conn->query("SET time_zone = '+08:00'");
-                return $conn;
-            }
-            
-            $attempts++;
-            if ($attempts < DB_RETRY_ATTEMPTS) {
-                sleep(1);
-            }
-        } catch (Exception $e) {
+            $pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
+            return $pdo;
+        } catch (PDOException $e) {
             error_log("Database connection attempt {$attempts} failed: " . $e->getMessage());
             $attempts++;
             if ($attempts >= DB_RETRY_ATTEMPTS) {
-                throw $e;
+                throw new PDOException(
+                    "Failed to connect to database after {$attempts} attempts: " . $e->getMessage(),
+                    (int)$e->getCode()
+                );
             }
             sleep(1);
         }
     }
     
-    throw new Exception("Failed to connect to database after {$attempts} attempts");
+    // This should never be reached due to the exception above
+    throw new RuntimeException("Failed to connect to database after {$attempts} attempts");
 }
 
-// Sanitization helper
-function sanitizeInput($data, $conn = null) {
-    if (!$conn) {
-        $conn = initDatabaseConnection();
+/**
+ * Sanitize input data for safe database operations
+ * @param mixed $data Data to sanitize
+ * @return mixed Sanitized data
+ */
+function sanitizeInput($data) {
+    if (is_array($data)) {
+        return array_map('sanitizeInput', $data);
     }
-    $data = trim($data);
-    $data = stripslashes($data);
-    $data = htmlspecialchars($data);
-    return $conn->real_escape_string($data);
+    
+    if (is_string($data)) {
+        $data = trim($data);
+        $data = strip_tags($data);
+        $data = htmlspecialchars($data, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        return $data;
+    }
+    
+    return $data;
 }
 
-// Validation helpers
-function isValidEmail($email) {
-    return filter_var($email, FILTER_VALIDATE_EMAIL) !== false;
+/**
+ * Validate email address
+ * @param string $email Email to validate
+ * @return bool True if valid
+ */
+function isValidEmail(string $email): bool {
+    return filter_var($email, FILTER_VALIDATE_EMAIL) !== false &&
+           strlen($email) <= 255;
 }
 
-function isValidPassword($password) {
+/**
+ * Validate password strength
+ * @param string $password Password to validate
+ * @return bool True if valid
+ */
+function isValidPassword(string $password): bool {
     return strlen($password) >= 8 &&
+           strlen($password) <= 72 && // bcrypt max length
            preg_match('/[A-Z]/', $password) &&
            preg_match('/[a-z]/', $password) &&
-           preg_match('/[0-9]/', $password);
+           preg_match('/[0-9]/', $password) &&
+           preg_match('/[!@#$%^&*(),.?":{}|<>]/', $password);
 }
 
 // Error logging helper

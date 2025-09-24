@@ -1,119 +1,173 @@
 /**
  * OrderConfirmationHandler - Manages order confirmation UI and real-time updates
  */
-class OrderConfirmationHandler {
-  constructor() {
+const OrderConfirmationHandler = {
+  modal: null,
+  confirmBtn: null,
+  cancelBtn: null,
+  modalContent: null,
+  currentOrder: null,
+
+  init: function () {
+    console.log("Initializing OrderConfirmationHandler");
     this.modal = document.getElementById("orderConfirmationModal");
-    this.confirmBtn = document.querySelector(".btn-confirm");
-    this.cancelBtn = document.querySelector(".btn-cancel");
-    this.currentOrder = null;
-    this.isProcessing = false;
+    if (!this.modal) {
+      console.error("Order confirmation modal not found");
+      return this;
+    }
+
+    this.confirmBtn = this.modal.querySelector(".btn-confirm");
+    this.cancelBtn = this.modal.querySelector(".btn-cancel");
+    this.modalContent = this.modal.querySelector(".modal-body");
     this.orderStatusHandler = null;
     this.elements = null;
     this.ws = null;
 
     // Initialize WebSocket connection
     this.initWebSocket();
-
     this.bindEvents();
-  }
 
-  static init() {
-    // Create singleton instance
-    if (!OrderConfirmationHandler.instance) {
-      OrderConfirmationHandler.instance = new OrderConfirmationHandler();
-    }
+    return this;
+  },
 
-    return OrderConfirmationHandler.instance;
-  }
-
-  initWebSocket() {
-    if (this.ws?.readyState === WebSocket.CONNECTING) {
-      console.log("WebSocket connection already in progress");
+  show: function (orderData) {
+    console.log("Showing confirmation for order data:", orderData);
+    if (!this.modal || !this.modalContent) {
+      console.error("Modal elements not found");
       return;
     }
 
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const config = window.WS_CONFIG || {
-      host: "127.0.0.1",
-      port: 8080,
-      path: "/ws",
-    };
+    this.currentOrder = orderData;
 
-    const wsUrl = `${protocol}//${config.host}:${config.port}${config.path}`;
-    console.log("Connecting to WebSocket server at:", wsUrl);
+    // Update modal content
+    this.modalContent.innerHTML = this.generateOrderSummary(orderData);
+
+    // Show modal
+    this.modal.style.display = "block";
+    requestAnimationFrame(() => {
+      this.modal.classList.add("show");
+    });
+    document.body.style.overflow = "hidden"; // Prevent background scrolling
+  },
+
+  generateOrderSummary: function (orderData) {
+    if (!orderData || !orderData.items) {
+      return "<p>No order data available</p>";
+    }
+
+    let html = '<div class="order-summary">';
+    html += "<h3>Order Summary</h3>";
+
+    // Add items
+    orderData.items.forEach((item) => {
+      html += `
+        <div class="order-item">
+          <div class="item-details">
+            <span class="item-name">${item.name}</span>
+            <span class="item-quantity">x${item.quantity}</span>
+          </div>
+          <span class="item-price">₱${(item.price * item.quantity).toFixed(
+            2
+          )}</span>
+        </div>
+      `;
+    });
+
+    // Add customer details
+    html += `
+      <div class="customer-details">
+        <h4>Delivery Details</h4>
+        <p><strong>Name:</strong> ${orderData.customerName}</p>
+        <p><strong>Phone:</strong> ${orderData.phone}</p>
+        <p><strong>Address:</strong> ${orderData.address}</p>
+        ${
+          orderData.instructions
+            ? `<p><strong>Instructions:</strong> ${orderData.instructions}</p>`
+            : ""
+        }
+      </div>
+    `;
+
+    // Add total
+    html += `
+      <div class="order-total">
+        <strong>Total Amount:</strong>
+        <span class="total-price">₱${orderData.total || "0.00"}</span>
+      </div>
+    </div>`;
+
+    return html;
+  },
+
+  close: function () {
+    if (!this.modal) return;
+    console.log("Closing modal");
+    this.modal.classList.remove("show");
+    // Wait for animation to complete before hiding
+    setTimeout(() => {
+      this.modal.style.display = "none";
+      document.body.style.overflow = ""; // Restore scrolling
+
+      // Clear current order data
+      this.currentOrder = null;
+
+      // Reset modal content
+      if (this.modalContent) {
+        this.modalContent.innerHTML = "";
+      }
+    }, 300); // Match transition duration
+  },
+
+  initWebSocket: function () {
+    if (this.ws) {
+      console.log("WebSocket handler already initialized");
+      return;
+    }
 
     try {
-      this.ws = new WebSocket(wsUrl);
-      this.ws.reconnectAttempts = 0;
+      // Create new WebSocketHandler instance
+      this.ws = new WebSocketHandler();
 
-      this.ws.onopen = () => {
-        console.log("WebSocket connection established");
-        this.ws.reconnectAttempts = 0;
-
-        // Send authentication if token exists
-        if (window.WS_AUTH_TOKEN) {
-          try {
-            this.ws.send(
-              JSON.stringify({
-                type: "auth",
-                token: window.WS_AUTH_TOKEN,
-              })
-            );
-            console.log("WebSocket authentication sent");
-          } catch (authError) {
-            console.error("Failed to send authentication:", authError);
-          }
-        }
-      };
-
-      this.ws.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
-          this.handleWebSocketMessage(data);
-        } catch (error) {
-          console.error("Failed to parse WebSocket message:", error);
-        }
-      };
-
-      this.ws.onerror = (error) => {
-        console.error("WebSocket error:", error);
-        this.showError(
-          "Connection issues detected. Some features may be limited."
-        );
-      };
-
-      this.ws.onclose = (event) => {
-        console.log("WebSocket connection closed:", event.code, event.reason);
-
-        // Implement exponential backoff for reconnection
-        if (this.ws.reconnectAttempts < 5) {
-          const backoffTime = Math.min(
-            1000 * Math.pow(2, this.ws.reconnectAttempts),
-            30000
-          );
-          this.ws.reconnectAttempts++;
-          console.log(
-            `Reconnecting in ${backoffTime}ms (attempt ${this.ws.reconnectAttempts})`
-          );
-          setTimeout(() => this.initWebSocket(), backoffTime);
-        } else {
-          console.error("Max reconnection attempts reached");
+      // Initialize WebSocket with callbacks
+      this.ws = new WebSocketHandler({
+        onMessage: (data) => this.handleBusinessMessage(data),
+        onError: (error) =>
+          this.showError(
+            "Connection issues detected. Some features may be limited."
+          ),
+        onMaxReconnectAttemptsReached: () =>
           this.showError(
             "Unable to maintain connection. Please refresh the page."
-          );
-        }
-      };
+          ),
+        onAuthenticated: () => {
+          console.log("WebSocket connection authenticated");
+          this.authenticated = true;
+
+          // Resubscribe to order updates if needed
+          if (this.currentOrder) {
+            this.ws.safeSend({
+              type: "subscribe",
+              channel: `order_${this.currentOrder.id}`,
+            });
+          }
+        },
+      });
     } catch (error) {
       console.error("Failed to initialize WebSocket:", error);
       this.showError(
         "Failed to establish connection. Some features may be limited."
       );
     }
-  }
+  },
 
-  handleWebSocketMessage(data) {
-    console.log("Received WebSocket message:", data);
+  handleBusinessMessage: function (data) {
+    console.log("Received business message:", data);
+
+    // Only handle business messages when connection is ready
+    if (!this.ws.isReady()) {
+      console.log("Ignoring message: Connection not ready");
+      return;
+    }
 
     switch (data.type) {
       case "order_update":
@@ -127,20 +181,24 @@ class OrderConfirmationHandler {
       case "order_confirmed":
         this.handleOrderConfirmed(data.data);
         break;
-
-      case "auth_success":
-        console.log("WebSocket authentication successful");
-        this.authenticated = true;
-        break;
-
-      case "error":
-        console.error("WebSocket error:", data.message);
-        this.showError(data.message);
-        break;
     }
-  }
+  },
 
-  bindEvents() {
+  onAuthenticated: function () {
+    console.log("WebSocket connection authenticated");
+    this.authenticated = true;
+
+    // Resubscribe to order updates if needed
+    if (this.currentOrder) {
+      this.ws.safeSend({
+        type: "subscribe",
+        channel: `order_${this.currentOrder.id}`,
+      });
+    }
+  },
+
+  bindEvents: function () {
+    // Main modal buttons
     if (this.confirmBtn) {
       this.confirmBtn.addEventListener("click", () =>
         this.showFinalConfirmation()
@@ -150,6 +208,19 @@ class OrderConfirmationHandler {
     if (this.cancelBtn) {
       this.cancelBtn.addEventListener("click", () => this.close());
     }
+
+    // Modal close button
+    const closeBtn = this.modal?.querySelector(".modal-close");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => this.close());
+    }
+
+    // Click outside modal to close
+    this.modal?.addEventListener("click", (e) => {
+      if (e.target === this.modal) {
+        this.close();
+      }
+    });
 
     // Final confirmation dialog buttons
     document
@@ -177,9 +248,9 @@ class OrderConfirmationHandler {
         }
       }
     });
-  }
+  },
 
-  handleOrderUpdate(data) {
+  handleOrderUpdate: function (data) {
     if (!data || !data.orderId) {
       console.error("Invalid order update data");
       return;
@@ -205,7 +276,7 @@ class OrderConfirmationHandler {
         );
         break;
     }
-  }
+  },
 
   handleOrderConfirmed(data) {
     if (!data || !data.orderId) {
@@ -228,7 +299,7 @@ class OrderConfirmationHandler {
     setTimeout(() => {
       window.location.href = `order_status.php?order_id=${data.orderId}`;
     }, 2000);
-  }
+  },
 
   showSuccessNotification(message, orderId) {
     // Show toast notification
@@ -249,11 +320,11 @@ class OrderConfirmationHandler {
       detail: { orderId, message },
     });
     window.dispatchEvent(event);
-  }
+  },
 
   showError(message) {
     this.showNotification(message, "error");
-  }
+  },
 
   showNotification(message, type = "info") {
     if (
@@ -264,7 +335,7 @@ class OrderConfirmationHandler {
     } else {
       console.log(`${type.toUpperCase()}: ${message}`);
     }
-  }
+  },
 
   showConfirmation(orderData) {
     try {
@@ -343,7 +414,7 @@ class OrderConfirmationHandler {
       this.showError(error.message);
       return false;
     }
-  }
+  },
 
   updateModalContent(orderData) {
     // Cache DOM elements for better performance
@@ -412,7 +483,7 @@ class OrderConfirmationHandler {
         this.showError("Failed to display order items");
       }
     }
-  }
+  },
 
   async processOrder() {
     if (this.isProcessing || !this.currentOrder) {
@@ -514,7 +585,7 @@ class OrderConfirmationHandler {
       this.showError("Failed to process order. Please try again.");
       this.resetConfirmButton();
     }
-  }
+  },
 
   setupOrderStatusPolling(orderId) {
     // Initialize order status handler if not exists
@@ -530,7 +601,7 @@ class OrderConfirmationHandler {
       body: { orderId },
     });
     this.orderStatusHandler.startPolling();
-  }
+  },
 
   handleOrderStatusUpdate(data) {
     // Handle order cancellation
@@ -558,7 +629,7 @@ class OrderConfirmationHandler {
     if (data.status === "completed") {
       this.orderStatusHandler.stopPolling();
     }
-  }
+  },
 
   handleOrderConfirmed(data) {
     // Show success message
@@ -573,12 +644,12 @@ class OrderConfirmationHandler {
       this.close();
       window.location.href = `order_confirmation.php?orderId=${data.orderId}`;
     }, 2000);
-  }
+  },
 
   handleOrderCancelled(data) {
     this.showError("Order was cancelled: " + (data.reason || ""));
     setTimeout(() => this.close(), 2000);
-  }
+  },
 
   showError(message) {
     const alertContainer = this.modal.querySelector(".modal-body");
@@ -587,7 +658,7 @@ class OrderConfirmationHandler {
     alert.innerHTML = `<i class="fas fa-exclamation-circle"></i> ${message}`;
     alertContainer.insertBefore(alert, alertContainer.firstChild);
     setTimeout(() => alert.remove(), 5000);
-  }
+  },
 
   resetConfirmButton() {
     if (this.confirmBtn) {
@@ -595,7 +666,12 @@ class OrderConfirmationHandler {
       this.confirmBtn.innerHTML = '<i class="fas fa-check"></i> Place Order';
     }
     this.isProcessing = false;
-  }
+  },
+
+  // For backward compatibility with older onclick handlers
+  confirm() {
+    this.showFinalConfirmation();
+  },
 
   showFinalConfirmation() {
     if (!this.currentOrder || !this.currentOrder.amounts?.total) return;
@@ -607,7 +683,7 @@ class OrderConfirmationHandler {
       amountSpan.textContent = this.currentOrder.amounts.total.toFixed(2);
       finalDialog.style.display = "block";
     }
-  }
+  },
 
   close() {
     this.modal.style.display = "none";
@@ -620,14 +696,14 @@ class OrderConfirmationHandler {
     if (finalDialog) {
       finalDialog.style.display = "none";
     }
-  }
+  },
 
   escapeHtml(text) {
     const div = document.createElement("div");
     div.textContent = text;
     return div.innerHTML;
-  }
-}
+  },
+};
 
 // Initialize when DOM is ready
 document.addEventListener("DOMContentLoaded", () => {
