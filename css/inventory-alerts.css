@@ -1,0 +1,58 @@
+.inventory-alerts-container {
+  position: fixed;
+  top: 20px;
+  right: 20px;
+  z-index: 1050;
+  max-width: 350px;
+  max-height: 80vh;
+  overflow-y: auto;
+}
+
+.inventory-alert {
+  margin-bottom: 10px;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.2);
+  animation: slideIn 0.3s ease-out;
+}
+
+@keyframes slideIn {
+  from {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.inventory-row {
+  transition: background-color 0.3s ease;
+}
+
+.inventory-row.alert-critical {
+  background-color: rgba(220, 53, 69, 0.1);
+}
+
+.inventory-row.alert-warning {
+  background-color: rgba(255, 193, 7, 0.1);
+}
+
+.inventory-summary {
+  display: flex;
+  gap: 20px;
+  padding: 15px;
+  background: #f8f9fa;
+  border-radius: 8px;
+  margin-bottom: 20px;
+}
+
+.summary-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+
+.summary-item i {
+  font-size: 1.2em;
+}

@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>K-Food Real-Time Communication Test</title>
+    <style>
+      body {
+        font-family: Arial, sans-serif;
+        margin: 20px;
+      }
+      .container {
+        max-width: 1200px;
+        margin: 0 auto;
+        display: flex;
+        gap: 20px;
+      }
+      .panel {
+        flex: 1;
+        padding: 15px;
+        border: 1px solid #ddd;
+        border-radius: 4px;
+      }
+      .messages {
+        height: 300px;
+        overflow-y: auto;
+        border: 1px solid #eee;
+        padding: 10px;
+        margin: 10px 0;
+        font-family: monospace;
+        font-size: 12px;
+      }
+      .status {
+        padding: 5px 10px;
+        margin: 5px 0;
+        border-radius: 3px;
+      }
+      .connected {
+        background: #d4edda;
+        color: #155724;
+      }
+      .disconnected {
+        background: #f8d7da;
+        color: #721c24;
+      }
+      .message {
+        margin: 5px 0;
+        padding: 5px;
+        border-bottom: 1px solid #eee;
+      }
+      .sent {
+        color: #004085;
+      }
+      .received {
+        color: #155724;
+      }
+      .error {
+        color: #721c24;
+      }
+      button {
+        margin: 5px;
+        padding: 5px 10px;
+      }
+      .timestamp {
+        color: #666;
+        font-size: 0.8em;
+      }
+      .controls {
+        margin: 10px 0;
+      }
+      select,
+      input {
+        margin: 5px;
+        padding: 5px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>K-Food Real-Time Communication Test</h1>
+
+    <div class="container">
+      <!-- Customer Panel -->
+      <div class="panel" id="customerPanel">
+        <h2>Customer Interface</h2>
+        <div class="status" id="customerStatus">Disconnected</div>
+        <div class="controls">
+          <button onclick="customerConnect()">Connect</button>
+          <button onclick="customerDisconnect()">Disconnect</button>
+          <button onclick="placeOrder()">Place Test Order</button>
+          <button onclick="cancelOrder()">Cancel Order</button>
+        </div>
+        <div class="messages" id="customerMessages"></div>
+      </div>
+
+      <!-- Crew Panel -->
+      <div class="panel" id="crewPanel">
+        <h2>Crew Interface</h2>
+        <div class="status" id="crewStatus">Disconnected</div>
+        <div class="controls">
+          <button onclick="crewConnect()">Connect</button>
+          <button onclick="crewDisconnect()">Disconnect</button>
+          <button onclick="updateOrderStatus('preparing')">
+            Mark Preparing
+          </button>
+          <button onclick="updateOrderStatus('ready')">Mark Ready</button>
+          <button onclick="updateOrderStatus('completed')">
+            Mark Completed
+          </button>
+        </div>
+        <div class="messages" id="crewMessages"></div>
+      </div>
+
+      <!-- Admin Panel -->
+      <div class="panel" id="adminPanel">
+        <h2>Admin Interface</h2>
+        <div class="status" id="adminStatus">Disconnected</div>
+        <div class="controls">
+          <button onclick="adminConnect()">Connect</button>
+          <button onclick="adminDisconnect()">Disconnect</button>
+          <button onclick="adminApproveOrder()">Approve Order</button>
+          <button onclick="getSystemStatus()">System Status</button>
+        </div>
+        <div class="messages" id="adminMessages"></div>
+      </div>
+    </div>
+
+    <script>
+      let customerWs = null;
+      let crewWs = null;
+      let adminWs = null;
+      let testOrderId = null;
+
+      // Utility functions
+      function log(panel, message, type = "normal") {
+        const messagesDiv = document.getElementById(panel + "Messages");
+        const div = document.createElement("div");
+        div.className = `message ${type}`;
+        const timestamp = new Date().toLocaleTimeString();
+        div.innerHTML = `<span class="timestamp">[${timestamp}]</span> ${message}`;
+        messagesDiv.insertBefore(div, messagesDiv.firstChild);
+      }
+
+      function updateStatus(panel, status, isConnected) {
+        const statusDiv = document.getElementById(panel + "Status");
+        statusDiv.textContent = status;
+        statusDiv.className =
+          "status " + (isConnected ? "connected" : "disconnected");
+      }
+
+      function connect(role) {
+        // Include authentication token in the WebSocket URL
+        const authToken = `test_token_${role}`;
+        const ws = new WebSocket(
+          `ws://127.0.0.1:8080/ws?token=${authToken}&role=${role}`
+        );
+
+        ws.onopen = () => {
+          updateStatus(role, "Connected", true);
+          log(role, "Connected to server");
+
+          // Send initial authentication message
+          ws.send(
+            JSON.stringify({
+              type: "authenticate",
+              token: authToken,
+              role: role,
+              timestamp: Date.now(),
+            })
+          );
+        };
+
+        ws.onclose = () => {
+          updateStatus(role, "Disconnected", false);
+          log(role, "Disconnected from server");
+          if (role === "customer") customerWs = null;
+          if (role === "crew") crewWs = null;
+          if (role === "admin") adminWs = null;
+        };
+
+        ws.onerror = (error) => {
+          log(role, "WebSocket error: " + error.message, "error");
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            const data = JSON.parse(event.data);
+            log(role, "Received: " + JSON.stringify(data, null, 2), "received");
+            handleMessage(role, data);
+          } catch (e) {
+            log(role, "Invalid message received: " + event.data, "error");
+          }
+        };
+
+        return ws;
+      }
+
+      function handleMessage(role, data) {
+        switch (data.type) {
+          case "auth_success":
+            log(role, "Authentication successful");
+            break;
+          case "order_update":
+            if (data.order && data.order.id) {
+              testOrderId = data.order.id;
+              if (role === "crew" || role === "admin") {
+                // Show notification for new orders
+                const status = data.order.status || "new";
+                log(
+                  role,
+                  `New order received: #${data.order.id} (${status})`,
+                  "received"
+                );
+                updateOrderDisplay(role, data.order);
+              } else if (role === "customer") {
+                // Update customer's order status
+                log(
+                  role,
+                  `Your order #${data.order.id} status: ${data.order.status}`,
+                  "received"
+                );
+              }
+            }
+            break;
+          case "status_update":
+            const statusMsg = `Order ${data.orderId} status changed to ${data.status}`;
+            log(role, statusMsg, "received");
+            if (role === "customer") {
+              updateCustomerOrderStatus(data.orderId, data.status);
+            } else if (role === "admin") {
+              updateAdminOrderStatus(data.orderId, data.status);
+            }
+            break;
+          case "system_status":
+            log(
+              role,
+              `System Status Update: ${JSON.stringify(data.status)}`,
+              "received"
+            );
+            updateSystemStatus(role, data.status);
+            break;
+          case "error":
+            log(role, "Error: " + data.message, "error");
+            break;
+        }
+      }
+
+      // Interface-specific functions
+      function customerConnect() {
+        if (!customerWs) {
+          customerWs = connect("customer");
+        }
+      }
+
+      function crewConnect() {
+        if (!crewWs) {
+          crewWs = connect("crew");
+        }
+      }
+
+      function adminConnect() {
+        if (!adminWs) {
+          adminWs = connect("admin");
+        }
+      }
+
+      // Helper functions for updating UI
+      function updateOrderDisplay(role, order) {
+        // Update the UI based on new order information
+        const statusClass = order.status === "pending" ? "new" : order.status;
+        log(role, `Order #${order.id} - Status: ${order.status}`, statusClass);
+      }
+
+      function updateCustomerOrderStatus(orderId, status) {
+        const statusDiv = document.createElement("div");
+        statusDiv.className = `status-update ${status}`;
+        statusDiv.textContent = `Your order #${orderId} is now ${status}`;
+        document
+          .getElementById("customerMessages")
+          .insertBefore(
+            statusDiv,
+            document.getElementById("customerMessages").firstChild
+          );
+      }
+
+      function updateAdminOrderStatus(orderId, status) {
+        const statusDiv = document.createElement("div");
+        statusDiv.className = `status-update ${status}`;
+        statusDiv.textContent = `Order #${orderId} - Status updated to ${status}`;
+        document
+          .getElementById("adminMessages")
+          .insertBefore(
+            statusDiv,
+            document.getElementById("adminMessages").firstChild
+          );
+      }
+
+      function updateSystemStatus(role, status) {
+        const statusContainer = document.createElement("div");
+        statusContainer.className = "system-status";
+        statusContainer.innerHTML = `
+          <strong>System Status Update:</strong><br>
+          Active Orders: ${status.activeOrders || 0}<br>
+          Kitchen Status: ${status.kitchenStatus || "Normal"}<br>
+          Wait Time: ${status.estimatedWaitTime || "0"} minutes
+        `;
+        document
+          .getElementById(`${role}Messages`)
+          .insertBefore(
+            statusContainer,
+            document.getElementById(`${role}Messages`).firstChild
+          );
+      }
+
+      function placeOrder() {
+        if (!customerWs) {
+          log("customer", "Not connected", "error");
+          return;
+        }
+
+        const order = {
+          type: "order_update",
+          order: {
+            id: "TEST-" + Date.now(),
+            status: "pending",
+            items: [
+              { name: "Bibimbap", quantity: 1, price: 12.99 },
+              { name: "Kimchi", quantity: 2, price: 3.99 },
+            ],
+            total: 20.97,
+            timestamp: Date.now(),
+            customer: "test_customer", // Add customer identifier
+          },
+        };
+
+        customerWs.send(JSON.stringify(order));
+        log(
+          "customer",
+          "Order placed: " + JSON.stringify(order, null, 2),
+          "sent"
+        );
+        testOrderId = order.order.id;
+      }
+
+      function cancelOrder() {
+        if (!customerWs || !testOrderId) {
+          log("customer", "No active order to cancel", "error");
+          return;
+        }
+
+        const cancelMsg = {
+          type: "order_update",
+          order: {
+            id: testOrderId,
+            status: "cancelled",
+            timestamp: Date.now(),
+          },
+        };
+
+        customerWs.send(JSON.stringify(cancelMsg));
+        log("customer", "Cancellation request sent", "sent");
+      }
+
+      function updateOrderStatus(status) {
+        if (!crewWs || !testOrderId) {
+          log("crew", "No active order to update", "error");
+          return;
+        }
+
+        const updateMsg = {
+          type: "status_update",
+          orderId: testOrderId,
+          status: status,
+          timestamp: Date.now(),
+        };
+
+        crewWs.send(JSON.stringify(updateMsg));
+        log("crew", `Status update sent: ${status}`, "sent");
+      }
+
+      function getSystemStatus() {
+        if (!adminWs) {
+          log("admin", "Not connected", "error");
+          return;
+        }
+
+        const statusRequest = {
+          type: "system_status",
+          action: "get",
+          requestId: Date.now(),
+          timestamp: Date.now(),
+        };
+
+        adminWs.send(JSON.stringify(statusRequest));
+        log("admin", "System status request sent", "sent");
+      }
+
+      // Disconnect functions
+      function customerDisconnect() {
+        if (customerWs) {
+          customerWs.close();
+          customerWs = null;
+          updateStatus("customer", "Disconnected", false);
+          log("customer", "Disconnected by user", "error");
+        }
+      }
+      function crewDisconnect() {
+        if (crewWs) {
+          crewWs.close();
+          crewWs = null;
+          updateStatus("crew", "Disconnected", false);
+          log("crew", "Disconnected by user", "error");
+        }
+      }
+      function adminDisconnect() {
+        if (adminWs) {
+          adminWs.close();
+          adminWs = null;
+          updateStatus("admin", "Disconnected", false);
+          log("admin", "Disconnected by user", "error");
+        }
+      }
+
+      // Admin approve order feature
+      function adminApproveOrder() {
+        if (!adminWs || !testOrderId) {
+          log("admin", "No active order to approve", "error");
+          return;
+        }
+        const approveMsg = {
+          type: "status_update",
+          orderId: testOrderId,
+          status: "approved",
+          timestamp: Date.now(),
+        };
+        adminWs.send(JSON.stringify(approveMsg));
+        log("admin", "Order approved", "sent");
+      }
+    </script>
+  </body>
+</html>

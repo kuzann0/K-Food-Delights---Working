@@ -1,0 +1,424 @@
+<?php
+namespace KFood\WebSocket;
+
+use Ratchet\MessageComponentInterface;
+use Ratchet\ConnectionInterface;
+use Monolog\Logger;
+use Monolog\Handler\StreamHandler;
+use KFood\Auth\AuthManager;
+
+class WebSocketServer implements MessageComponentInterface {
+    protected $clients;
+    protected $logger;
+    protected $authenticatedClients;
+    protected $clientRoles;
+    protected $subscriptions;
+    protected $messageQueues;
+    protected $config;
+    protected $heartbeats;
+    protected $orderUpdates;
+    protected $loop;
+
+    public function __construct() {
+        // Initialize collections
+        $this->clients = new \SplObjectStorage;
+        $this->authenticatedClients = new \SplObjectStorage;
+        $this->clientRoles = new \SplObjectStorage;
+        $this->subscriptions = [];
+        $this->messageQueues = [];
+        $this->heartbeats = [];
+        $this->orderUpdates = [];
+        
+        // Set up loop and periodic tasks
+        $this->loop = \React\EventLoop\Loop::get();
+        
+        // Check heartbeats every 30 seconds
+        $this->loop->addPeriodicTimer(30, function() {
+            $this->checkHeartbeats();
+        });
+        
+        // Process message queues every 5 seconds
+        $this->loop->addPeriodicTimer(5, function() {
+            $this->processMessageQueues();
+        });
+        
+        // Initialize logger
+        $this->logger = new Logger('websocket');
+        $this->logger->pushHandler(new StreamHandler(
+            __DIR__ . '/../logs/websocket.log',
+            Logger::DEBUG
+        ));
+
+        // Load configuration
+        $configPath = __DIR__ . '/../api/config/websocket.php';
+        if (file_exists($configPath)) {
+            $this->config = require $configPath;
+        } else {
+            $this->logger->warning('WebSocket config file not found, using defaults');
+            $this->config = [
+                'server' => [
+                    'port' => 8080,
+                    'address' => '0.0.0.0'
+                ]
+            ];
+        }
+    }
+
+    public function onOpen(ConnectionInterface $conn) {
+        $this->clients->attach($conn);
+        $this->heartbeats[$conn->resourceId] = time();
+        $this->logger->info("New connection! ({$conn->resourceId})");
+        
+        // Setup auth timeout timer
+        $this->loop->addTimer(30, function() use ($conn) {
+            if (!$this->authenticatedClients->contains($conn)) {
+                $this->logger->warning("Client {$conn->resourceId} failed to authenticate within timeout");
+                $this->sendError($conn, 'Authentication timeout');
+                $conn->close();
+            }
+        });
+        
+        // Send welcome message
+        $this->send($conn, [
+            'type' => 'welcome',
+            'message' => 'Please authenticate within 30 seconds',
+            'connectionId' => $conn->resourceId
+        ]);
+    }
+
+    public function onMessage(ConnectionInterface $from, $msg) {
+        try {
+            $data = json_decode($msg, true);
+            if (!$data || !isset($data['type'])) {
+                throw new \Exception('Invalid message format');
+            }
+
+            // Handle authentication first
+            if ($data['type'] === 'auth') {
+                $this->handleAuthentication($from, $data);
+                return;
+            }
+
+            // Check if client is authenticated
+            if (!$this->authenticatedClients->contains($from)) {
+                $this->sendError($from, 'Not authenticated');
+                return;
+            }
+
+            // Route messages based on type
+            switch ($data['type']) {
+                case 'ping':
+                    $this->handlePing($from, $data);
+                    break;
+
+                case 'order_update':
+                    $this->handleOrderUpdate($from, $data);
+                    break;
+
+                case 'status_update':
+                    $this->handleStatusUpdate($from, $data);
+                    break;
+
+                case 'subscribe':
+                    $this->handleSubscription($from, $data);
+                    break;
+                
+                case 'order_status_query':
+                    $this->handleOrderStatusQuery($from, $data);
+                    break;
+
+                case 'kitchen_status':
+                    $this->handleKitchenStatus($from, $data);
+                    break;
+
+                case 'payment_status':
+                    $this->handlePaymentStatus($from, $data);
+                    break;
+
+                default:
+                    $this->logger->warning("Unknown message type: {$data['type']}");
+                    $this->sendError($from, "Unknown message type: {$data['type']}");
+            }
+        } catch (\Exception $e) {
+            error_log("Error processing message: " . $e->getMessage());
+            $this->sendError($from, 'Internal server error');
+        }
+    }
+
+    public function onClose(ConnectionInterface $conn) {
+        $this->cleanup($conn);
+        $this->logger->info("Connection {$conn->resourceId} has disconnected");
+    }
+
+    public function onError(ConnectionInterface $conn, \Exception $e) {
+        $this->logger->error("Error occurred: {$e->getMessage()}");
+        $this->cleanup($conn);
+        $conn->close();
+    }
+
+    private function handleAuthentication($client, $data) {
+        try {
+            if (!isset($data['token']) || !isset($data['role'])) {
+                $this->sendError($client, 'Invalid authentication data');
+                return;
+            }
+
+            // Verify the token
+            if ($this->verifyToken($data['token'], $data['role'])) {
+                $this->authenticatedClients->attach($client);
+                $this->clientRoles->offsetSet($client, $data['role']);
+                
+                $this->send($client, [
+                    'type' => 'auth_success',
+                    'role' => $data['role']
+                ]);
+
+                $this->logger->info("Client {$client->resourceId} authenticated as {$data['role']}");
+            } else {
+                $this->sendError($client, 'Invalid authentication token');
+                $client->close();
+            }
+        } catch (\Exception $e) {
+            $this->logger->error("Authentication error: {$e->getMessage()}");
+            $this->sendError($client, 'Authentication failed');
+            $client->close();
+        }
+    }
+
+    private function verifyToken($token, $role) {
+        try {
+            require_once __DIR__ . '/AuthManager.php';
+            $authManager = new AuthManager();
+            return $authManager->validateWebSocketToken($token) && 
+                   isset($_SESSION['user_role']) && 
+                   $_SESSION['user_role'] === $role;
+        } catch (\Exception $e) {
+            $this->logger->error("Token verification error: " . $e->getMessage());
+            return false;
+        }
+    }
+
+    protected function handleSubscription($client, $data) {
+        if (!isset($data['channel'])) {
+            $this->sendError($client, 'No subscription channel specified');
+            return;
+        }
+
+        $role = $this->clientRoles->offsetGet($client);
+        if (!$this->canSubscribe($role, $data['channel'])) {
+            $this->sendError($client, 'Not authorized to subscribe to this channel');
+            return;
+        }
+
+        $channel = $data['channel'];
+        if (!isset($this->subscriptions[$channel])) {
+            $this->subscriptions[$channel] = new \SplObjectStorage;
+        }
+        $this->subscriptions[$channel]->attach($client);
+
+        $this->send($client, [
+            'type' => 'subscription_success',
+            'channel' => $channel
+        ]);
+    }
+
+    protected function handleOrderStatusQuery($client, $data) {
+        if (!isset($data['orderId'])) {
+            $this->sendError($client, 'Order ID not specified');
+            return;
+        }
+
+        if (isset($this->orderUpdates[$data['orderId']])) {
+            $this->send($client, [
+                'type' => 'order_status',
+                'orderId' => $data['orderId'],
+                'status' => $this->orderUpdates[$data['orderId']]
+            ]);
+        } else {
+            $this->sendError($client, 'Order not found');
+        }
+    }
+
+    protected function handleKitchenStatus($client, $data) {
+        $role = $this->clientRoles->offsetGet($client);
+        if (!in_array($role, ['crew', 'admin'])) {
+            $this->sendError($client, 'Not authorized to send kitchen status');
+            return;
+        }
+
+        $this->broadcast([
+            'type' => 'kitchen_status',
+            'status' => $data['status'],
+            'timestamp' => time()
+        ]);
+    }
+
+    protected function handlePaymentStatus($client, $data) {
+        $role = $this->clientRoles->offsetGet($client);
+        if (!in_array($role, ['admin', 'system'])) {
+            $this->sendError($client, 'Not authorized to send payment status');
+            return;
+        }
+
+        if (!isset($data['orderId']) || !isset($data['status'])) {
+            $this->sendError($client, 'Missing order ID or status');
+            return;
+        }
+
+        $this->broadcast([
+            'type' => 'payment_status',
+            'orderId' => $data['orderId'],
+            'status' => $data['status'],
+            'timestamp' => time()
+        ]);
+    }
+
+    protected function handleOrderUpdate($from, $data) {
+        $role = $this->clientRoles->offsetGet($from);
+        if (!in_array($role, ['customer', 'admin'])) {
+            $this->sendError($from, 'Not authorized to send order updates');
+            return;
+        }
+
+        $this->orderUpdates[$data['orderId']] = $data['status'];
+
+        $this->broadcastToRole('crew', [
+            'type' => 'new_order',
+            'order' => $data['order']
+        ], $from);
+    }
+
+    protected function handleStatusUpdate($from, $data) {
+        $role = $this->clientRoles->offsetGet($from);
+        if (!in_array($role, ['crew', 'admin'])) {
+            $this->sendError($from, 'Not authorized to send status updates');
+            return;
+        }
+
+        foreach ($this->authenticatedClients as $client) {
+            $this->send($client, [
+                'type' => 'status_update',
+                'status' => $data['status'],
+                'timestamp' => time()
+            ]);
+        }
+    }
+
+    protected function handlePing($client, $data) {
+        $this->send($client, [
+            'type' => 'pong',
+            'timestamp' => $data['timestamp'] ?? time()
+        ]);
+    }
+
+    protected function broadcast($message, $skip = null) {
+        foreach ($this->authenticatedClients as $client) {
+            if ($client !== $skip) {
+                $this->send($client, $message);
+            }
+        }
+    }
+
+    protected function broadcastToRole($role, $message, $skip = null) {
+        foreach ($this->authenticatedClients as $client) {
+            if ($client !== $skip && $this->clientRoles->offsetGet($client) === $role) {
+                $this->send($client, $message);
+            }
+        }
+    }
+
+    protected function broadcastToChannel($channel, $message, $skip = null) {
+        if (!isset($this->subscriptions[$channel])) {
+            return;
+        }
+
+        foreach ($this->subscriptions[$channel] as $client) {
+            if ($client !== $skip) {
+                $this->send($client, $message);
+            }
+        }
+    }
+
+    protected function send($client, $data) {
+        try {
+            $client->send(json_encode($data));
+        } catch (\Exception $e) {
+            $this->logger->error("Error sending message: " . $e->getMessage());
+            $this->cleanup($client);
+        }
+    }
+
+    protected function sendError($client, $message) {
+        $this->send($client, [
+            'type' => 'error',
+            'message' => $message
+        ]);
+    }
+
+    protected function cleanup($conn) {
+        $this->clients->detach($conn);
+        if ($this->authenticatedClients->contains($conn)) {
+            $this->authenticatedClients->detach($conn);
+        }
+        
+        foreach ($this->subscriptions as $channel => $subscribers) {
+            if ($subscribers->contains($conn)) {
+                $subscribers->detach($conn);
+            }
+            
+            // Clean up empty channels
+            if ($subscribers->count() === 0) {
+                unset($this->subscriptions[$channel]);
+            }
+        }
+    }
+
+    protected function canSubscribe($role, $channel) {
+        // Define channel access rules
+        $accessRules = [
+            'orders' => ['customer', 'crew', 'admin'],
+            'kitchen' => ['crew', 'admin'],
+            'admin' => ['admin'],
+            'system' => ['admin', 'system']
+        ];
+
+        return isset($accessRules[$channel]) && in_array($role, $accessRules[$channel]);
+    }
+
+    protected function processMessageQueues() {
+        foreach ($this->messageQueues as $clientId => $messages) {
+            if (!empty($messages)) {
+                foreach ($this->clients as $client) {
+                    if ($client->resourceId === $clientId) {
+                        foreach ($messages as $message) {
+                            try {
+                                $this->send($client, $message);
+                            } catch (\Exception $e) {
+                                $this->logger->error("Failed to send queued message: " . $e->getMessage());
+                            }
+                        }
+                        // Clear processed messages
+                        $this->messageQueues[$clientId] = [];
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    protected function checkHeartbeats() {
+        $now = time();
+        foreach ($this->clients as $client) {
+            if (!isset($this->heartbeats[$client->resourceId])) {
+                continue;
+            }
+            
+            $lastBeat = $this->heartbeats[$client->resourceId];
+            if ($now - $lastBeat > 60) { // No heartbeat for 60 seconds
+                $this->logger->warning("Client {$client->resourceId} heartbeat timeout");
+                $this->cleanup($client);
+                $client->close();
+            }
+        }
+    }
+}
